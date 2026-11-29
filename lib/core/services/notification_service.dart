@@ -56,13 +56,18 @@ class AppNotification {
   bool read;
 }
 
-class AppNotifier {
+class AppNotifier with WidgetsBindingObserver {
   AppNotifier._();
   static final AppNotifier instance = AppNotifier._();
+  static const String _androidSmallIcon = '@drawable/ic_stat_wavepass';
+
   final ValueNotifier<List<AppNotification>> feed = ValueNotifier([]);
+  final ValueNotifier<bool?> permissionGranted = ValueNotifier(null);
   final FlutterLocalNotificationsPlugin _bar = FlutterLocalNotificationsPlugin();
   bool _barReady = false;
+  bool _observerAttached = false;
   int _nextNotifId = 1000;
+  String? lastBarError;
   Timer? _pollTimer;
   String? _pollVenueId;
   bool _isRefreshingPayments = false;
@@ -78,9 +83,28 @@ class AppNotifier {
   }
 
   /// Initializes the local notifications plugin, sets up high-importance channels,
-  /// and requests POST_NOTIFICATIONS permission on Android 13+.
+  /// checks notification permission status, and attaches lifecycle observer.
   Future<void> init() async {
+    if (!_observerAttached) {
+      try {
+        WidgetsBinding.instance.addObserver(this);
+        _observerAttached = true;
+      } catch (_) {}
+    }
     await _ensureBar();
+    await checkPermission();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      checkPermission();
+      final vid = _pollVenueId ?? VenueStateService.instance.currentVenueId;
+      if (vid != null && vid.isNotEmpty) {
+        _subscribeRealtime(vid);
+        refreshPayments(vid, showBar: true, showModal: true);
+      }
+    }
   }
 
   int get unread => feed.value.where((n) => !n.read).length;
@@ -391,13 +415,30 @@ class AppNotifier {
       show(c, type: NotifyType.info, title: title, message: msg, showDeviceBar: showDeviceBar, venueId: venueId, persistToCloud: persistToCloud);
 
   // ── Device notification bar (venue-owner payment alerts & system bar) ───
+  Future<bool> checkPermission() async {
+    try {
+      await _ensureBar();
+      final androidPlugin = _bar.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      if (androidPlugin != null) {
+        final enabled = await androidPlugin.areNotificationsEnabled();
+        permissionGranted.value = enabled;
+        return enabled ?? false;
+      }
+    } catch (e) {
+      debugPrint('Error checking notification permission: $e');
+    }
+    return false;
+  }
+
   Future<bool> requestPermission() async {
     try {
       await _ensureBar();
       final androidPlugin = _bar.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
       if (androidPlugin != null) {
         final res = await androidPlugin.requestNotificationsPermission();
-        return res ?? false;
+        final enabled = res ?? await androidPlugin.areNotificationsEnabled() ?? false;
+        permissionGranted.value = enabled;
+        return enabled;
       }
     } catch (e) {
       debugPrint('Error requesting notification permission: $e');
@@ -405,10 +446,52 @@ class AppNotifier {
     return false;
   }
 
+  /// Sends a live test notification to verify Android permission, channel, sound,
+  /// vibration, and status bar icon. Returns null on success or error message on failure.
+  Future<String?> sendTestNotification({BuildContext? context}) async {
+    lastBarError = null;
+    final granted = await requestPermission();
+    await _ensureBar();
+    if (!_barReady) {
+      return lastBarError ?? 'Notification service could not initialize on this device.';
+    }
+    if (!granted) {
+      return 'Notifications are blocked in Android settings for Wavepass. Enable them in App Info → Notifications.';
+    }
+    await _showBar(
+      title: 'WavePass Notifications Active',
+      message: 'Device status bar alerts, sound, and vibration are working properly.',
+      type: NotifyType.success,
+    );
+    if (lastBarError != null) {
+      return lastBarError;
+    }
+    final n = AppNotification(
+      type: NotifyType.success,
+      title: 'WavePass Notifications Active',
+      message: 'Test alert delivered to your device notification bar.',
+      venueId: _pollVenueId ?? VenueStateService.instance.currentVenueId,
+    );
+    _add(n);
+    if (context != null && context.mounted) {
+      try {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          _buildModal(
+            type: NotifyType.success,
+            title: 'Test Notification Sent',
+            message: 'Check your Android notification bar above.',
+          ),
+        );
+      } catch (_) {}
+    }
+    return null;
+  }
+
   Future<void> _ensureBar() async {
     if (_barReady) return;
     try {
-      const android = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const android = AndroidInitializationSettings(_androidSmallIcon);
       await _bar.initialize(
         const InitializationSettings(android: android),
         onDidReceiveNotificationResponse: (NotificationResponse response) async {
@@ -437,7 +520,9 @@ class AppNotifier {
         await androidPlugin.createNotificationChannel(channelAlerts);
       }
       _barReady = true;
+      lastBarError = null;
     } catch (e) {
+      lastBarError = e.toString();
       debugPrint('Error initializing notification bar: $e');
     }
   }
@@ -613,26 +698,52 @@ class AppNotifier {
       }
 
       final notifId = _nextNotifId++;
-      await _bar.show(
-        notifId,
-        title,
-        message,
-        NotificationDetails(
-          android: AndroidNotificationDetails(
-            channelId,
-            channelName,
-            importance: isPayment ? Importance.max : Importance.high,
-            priority: Priority.high,
-            icon: '@mipmap/ic_launcher',
-            channelShowBadge: true,
-            playSound: true,
-            enableVibration: true,
-            actions: actions.isNotEmpty ? actions : null,
+      try {
+        await _bar.show(
+          notifId,
+          title,
+          message,
+          NotificationDetails(
+            android: AndroidNotificationDetails(
+              channelId,
+              channelName,
+              importance: isPayment ? Importance.max : Importance.high,
+              priority: Priority.high,
+              icon: _androidSmallIcon,
+              channelShowBadge: true,
+              playSound: true,
+              enableVibration: true,
+              actions: actions.isNotEmpty ? actions : null,
+            ),
           ),
-        ),
-        payload: payload,
-      );
+          payload: payload,
+        );
+        lastBarError = null;
+      } catch (iconErr) {
+        // Fallback without explicit icon override if device resolves default init icon
+        debugPrint('Retrying bar notification with default icon after error: $iconErr');
+        await _bar.show(
+          notifId,
+          title,
+          message,
+          NotificationDetails(
+            android: AndroidNotificationDetails(
+              channelId,
+              channelName,
+              importance: isPayment ? Importance.max : Importance.high,
+              priority: Priority.high,
+              channelShowBadge: true,
+              playSound: true,
+              enableVibration: true,
+              actions: actions.isNotEmpty ? actions : null,
+            ),
+          ),
+          payload: payload,
+        );
+        lastBarError = null;
+      }
     } catch (e) {
+      lastBarError = e.toString();
       debugPrint('Error showing bar notification: $e');
     }
   }
@@ -681,7 +792,12 @@ class AppNotifier {
   /// render the identical in-app modal plus the Android notification bar.
   void startPaymentPolling(String venueId, {Duration interval = const Duration(seconds: 15)}) {
     if (_pollVenueId == venueId && _pollTimer?.isActive == true) return;
+    final switchingVenue = _pollVenueId != null && _pollVenueId != venueId;
     stopPaymentPolling();
+    if (switchingVenue) {
+      _seenRemoteIds.clear();
+      feed.value = [];
+    }
     _pollVenueId = venueId;
     _subscribeRealtime(venueId);
     _pollTimer = Timer.periodic(interval, (_) => refreshPayments(venueId, showBar: true, showModal: true));

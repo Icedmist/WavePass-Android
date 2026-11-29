@@ -8,6 +8,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../core/services/notification_service.dart';
 import '../core/services/router_discovery_service.dart';
 import '../core/services/supabase_service.dart';
 import '../core/services/venue_state_service.dart';
@@ -317,12 +318,13 @@ class _BatchVouchersScreenState extends State<BatchVouchersScreen> {
             ? ' (${cloudConfirmed.length} confirmed in cloud)'
             : ' (cloud sync failed)';
         final allLanded = routerPushed == compiled.length || cloudConfirmed.length == compiled.length;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Generated ${_generated.length} vouchers successfully!$routerInfo$cloudInfo'),
-            backgroundColor: allLanded ? AppColors.accentGreen : AppColors.accentRed,
-            duration: const Duration(seconds: 5),
-          ),
+        AppNotifier.instance.notify(
+          context: context,
+          type: allLanded ? NotifyType.info : NotifyType.warning,
+          title: 'Generated ${_generated.length} Vouchers',
+          message: 'Created ${_generated.length} vouchers$routerInfo$cloudInfo.',
+          venueId: VenueStateService.instance.currentVenueId,
+          reference: 'BATCH_VOUCHERS:${DateTime.now().millisecondsSinceEpoch}:${_generated.length}',
         );
       }
     } catch (e) {

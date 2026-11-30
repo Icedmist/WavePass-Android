@@ -251,6 +251,16 @@ void main() {
           final str = utf8.decode(data, allowMalformed: true);
           if (str.contains('/login')) {
             socket.add([5, 0x21, 0x64, 0x6F, 0x6E, 0x65, 0]);
+          } else if (str.contains('/ip/dhcp-server/print')) {
+            executedWords.add(str);
+            socket.add([
+              3, 0x21, 0x72, 0x65,
+              ...MikrotikApiClient.encodeWord('=.id=*1'),
+              ...MikrotikApiClient.encodeWord('=name=defconf'),
+              0,
+              5, 0x21, 0x64, 0x6F, 0x6E, 0x65,
+              0,
+            ]);
           } else {
             executedWords.add(str);
             socket.add([5, 0x21, 0x64, 0x6F, 0x6E, 0x65, 0]);
@@ -266,7 +276,8 @@ void main() {
       expect(res['profile'], isTrue);
       expect(res['cloudSyncScheduler'], isTrue);
       final profileSentence = executedWords.firstWhere((w) => w.contains('/ip/hotspot/profile/add'));
-      expect(profileSentence, contains('login-by=mac,mac-cookie,http-chap,http-pap,trial'));
+      expect(profileSentence, contains('login-by=mac-cookie,cookie,http-chap,http-pap,trial'));
+      expect(profileSentence, contains('http-cookie-lifetime=3d'));
       expect(profileSentence, contains('trial-user-profile=wp-payment-trial'));
       expect(profileSentence, contains('trial-uptime=2m/24h'));
       expect(profileSentence, isNot(contains('addresses-per-mac=1')));
@@ -277,7 +288,9 @@ void main() {
       expect(hotspotSentence, contains('addresses-per-mac=1'));
 
       final dhcpSentence = executedWords.firstWhere((w) => w.contains('/ip/dhcp-server/set'));
+      expect(dhcpSentence, contains('=.id=*1'));
       expect(dhcpSentence, contains('lease-time=1d'));
+      expect(dhcpSentence, isNot(contains('=[find]')));
 
       final userProfileSentence = executedWords.firstWhere((w) => w.contains('/ip/hotspot/user/profile/add'));
       expect(userProfileSentence, contains('add-mac-cookie=yes'));

@@ -63,8 +63,8 @@ void main() {
         expect(p['add-mac-cookie'], 'yes');
         expect(p['mac-cookie-timeout'], '3d');
         expect(p['on-login'], RouterDiscoveryService.onLoginScript);
-        expect(p['keepalive-timeout'], '2m');
-        expect(p['idle-timeout'], isNotNull);
+        expect(p['keepalive-timeout'], p['name'] == 'wp-payment-trial' ? '2m' : '10m');
+        expect(p['idle-timeout'], p['name'] == 'wp-payment-trial' ? '1m' : 'none');
         expect(p['status-autorefresh'], '1m');
         expect(p['session-timeout'], isNotNull);
         expect(p['rate-limit'], isNotNull);

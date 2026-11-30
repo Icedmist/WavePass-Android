@@ -31,6 +31,7 @@ class VoucherRecord {
   int? bytesIn;
   int? bytesOut;
   String? source; // 'local', 'router', 'supabase'
+  String? routerName;
 
   VoucherRecord({
     required this.code,
@@ -52,6 +53,7 @@ class VoucherRecord {
     this.bytesIn,
     this.bytesOut,
     this.source,
+    this.routerName,
   });
 
   String get effectivePassword => (password != null && password!.isNotEmpty) ? password! : code;
@@ -148,6 +150,7 @@ class VoucherRecord {
         'bytesIn': bytesIn,
         'bytesOut': bytesOut,
         'source': source,
+        'routerName': routerName,
       };
 
   factory VoucherRecord.fromJson(Map<String, dynamic> json) {
@@ -178,6 +181,7 @@ class VoucherRecord {
       bytesIn: (json['bytesIn'] as num?)?.toInt(),
       bytesOut: (json['bytesOut'] as num?)?.toInt(),
       source: json['source']?.toString(),
+      routerName: json['routerName']?.toString(),
     );
   }
 }
@@ -346,7 +350,7 @@ class VoucherHistoryService {
         'issuedAt': DateTime.now().toIso8601String(),
         // ignore: use_null_aware_elements
         if (expiresAt != null) 'expiresAt': expiresAt.toIso8601String(),
-      }, onConflict: 'codeHash');
+      }, onConflict: 'codeHash', ignoreDuplicates: true);
     } catch (e) {
       debugPrint('[VoucherHistoryService] Cloud voucher sync note: $e');
     }
@@ -398,19 +402,12 @@ class VoucherHistoryService {
   @visibleForTesting
   MikrotikApiClient? mockClient;
 
-  /// Connects to the venue router using local LAN first, falling back to tunnel endpoint.
-  Future<MikrotikApiClient?> _getConnectedClient() async {
-    if (mockClient != null) return mockClient;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final localIp = prefs.getString(RouterDiscoveryService.keyRouterLocalIp) ?? '192.168.88.1';
-      final user = prefs.getString(RouterDiscoveryService.keyRouterUsername) ?? 'admin';
-      final pass = prefs.getString(RouterDiscoveryService.keyRouterPassword) ?? '';
-      final tunnel = prefs.getString(RouterDiscoveryService.keyRouterTunnelEndpoint);
-
-      // 1. Try local IP first
+  /// Connects to a specific [RouterProfile] using local LAN first, then tunnel fallback.
+  Future<MikrotikApiClient?> _connectToProfile(RouterProfile router) async {
+    Future<MikrotikApiClient?> tryHost(String raw) async {
       try {
-        var host = localIp.trim();
+        var host = raw.trim();
+        if (host.isEmpty || RouterDiscoveryService.isForbiddenIspGateway(host)) return null;
         int port = 8728;
         if (host.startsWith('api://')) host = host.substring(6);
         if (host.startsWith('http://')) host = host.substring(7);
@@ -421,38 +418,83 @@ class VoucherHistoryService {
           port = int.tryParse(p[1]) ?? 8728;
         }
         if (host.contains('/')) host = host.split('/').first;
-
-        final client = MikrotikApiClient(host: host, port: port);
-        if (await client.connectAndLogin(user, pass)) {
+        if (host.isEmpty) return null;
+        final client = MikrotikApiClient(host: host, port: port, timeout: const Duration(seconds: 4));
+        if (await client.connectAndLogin(router.username, router.password)) {
           return client;
         }
         await client.close();
       } catch (_) {}
+      return null;
+    }
 
-      // 2. Fallback to tunnel endpoint if configured
-      if (tunnel != null && tunnel.trim().isNotEmpty) {
-        try {
-          var host = tunnel.trim();
-          int port = 8728;
-          if (host.startsWith('api://')) host = host.substring(6);
-          if (host.startsWith('http://')) host = host.substring(7);
-          if (host.startsWith('https://')) host = host.substring(8);
-          if (host.contains(':')) {
-            final p = host.split(':');
-            host = p[0];
-            port = int.tryParse(p[1]) ?? 8728;
-          }
-          if (host.contains('/')) host = host.split('/').first;
-
-          final client = MikrotikApiClient(host: host, port: port);
-          if (await client.connectAndLogin(user, pass)) {
-            return client;
-          }
-          await client.close();
-        } catch (_) {}
-      }
-    } catch (_) {}
+    final local = await tryHost(router.localIp);
+    if (local != null) return local;
+    if (router.tunnelEndpoint != null && router.tunnelEndpoint!.trim().isNotEmpty) {
+      return tryHost(router.tunnelEndpoint!);
+    }
     return null;
+  }
+
+  /// Connects concurrently to ALL configured MikroTik routers on the account.
+  /// Respects [mockClient] in unit tests.
+  Future<List<MapEntry<RouterProfile, MikrotikApiClient>>> _getConnectedClients() async {
+    if (mockClient != null) {
+      return [
+        MapEntry(
+          const RouterProfile(id: 'mock', name: 'Mock Router', localIp: '192.168.88.1'),
+          mockClient!,
+        ),
+      ];
+    }
+
+    final routers = await RouterDiscoveryService.loadRouters();
+    final List<RouterProfile> targets = routers.isNotEmpty
+        ? routers
+        : [await RouterDiscoveryService.getActiveRouter()];
+
+    final connected = <MapEntry<RouterProfile, MikrotikApiClient>>[];
+    final results = await Future.wait(targets.map((r) async {
+      final c = await _connectToProfile(r);
+      return c != null ? MapEntry(r, c) : null;
+    }));
+    for (final entry in results) {
+      if (entry != null) connected.add(entry);
+    }
+    return connected;
+  }
+
+  /// Pushes voucher status changes (ACTIVE/in_use, EXPIRED, MAC/IP/usedAt) back to the
+  /// cloud backend so multi-device views and `wavepass-cloud-sync` stay consistent
+  /// and expired passes are never resurrected onto routers.
+  Future<void> _syncRecordsToCloud(String? venueId, List<VoucherRecord> changed) async {
+    if (venueId == null || venueId.isEmpty || changed.isEmpty) return;
+    try {
+      final payload = changed.map((r) {
+        final eff = r.effectiveStatus;
+        final cloudStatus = eff == 'expired'
+            ? 'EXPIRED'
+            : (eff == 'in_use' ? 'ACTIVE' : 'ISSUED');
+        return <String, dynamic>{
+          'code': r.code,
+          if (r.password != null && r.password!.isNotEmpty) 'password': r.password,
+          'planTitle': r.planTitle,
+          'durationSeconds': r.durationSeconds,
+          'status': cloudStatus,
+          'sold': r.sold,
+          if (r.source != null) 'source': r.source,
+          if (r.usedAt != null) 'usedAt': r.usedAt!.toIso8601String(),
+          if (r.expiresAt != null) 'expiresAt': r.expiresAt!.toIso8601String(),
+          if (r.mac != null && r.mac!.isNotEmpty && r.mac != '—') 'mac': r.mac,
+          if (r.ip != null && r.ip!.isNotEmpty && r.ip != '—') 'ip': r.ip,
+        };
+      }).toList();
+      await WavePassApi.instance
+          .syncVouchers(venueId: venueId, vouchers: payload)
+          .timeout(const Duration(seconds: 8));
+    } catch (e) {
+      debugPrint('[VoucherHistoryService] Cloud status sync note: $e');
+    }
   }
 
   Future<List<VoucherRecord>> _getLocalHistory() async {
@@ -503,94 +545,154 @@ class VoucherHistoryService {
         ? true
         : await SystemAdminService.instance.isSystemAdmin();
 
-    // 1. Query Router Hardware via MikrotikApiClient only if venue is configured or superadmin
+    // 1. Query ALL connected MikroTik routers on this account via MikrotikApiClient
+    final List<VoucherRecord> cloudSyncBatch = [];
     if (currentVenue != null || isSuperAdmin) {
       try {
-        final client = await _getConnectedClient();
-        if (client != null) {
-          final activeUsers = await client.getHotspotActiveUsers();
-          final hotspotUsers = await client.getHotspotUsers();
+        final clients = await _getConnectedClients();
+        if (clients.isNotEmpty) {
+          final now = DateTime.now();
+          final Set<String> seenActiveKeys = {};
+          final Set<String> seenHotspotUserKeys = {};
 
-        final Map<String, Map<String, String>> activeMap = {};
-        for (final a in activeUsers) {
-          final u = a['user']?.toString().toUpperCase();
-          if (u != null && u.isNotEmpty) {
-            activeMap[u] = a;
-          }
-        }
+          for (final entry in clients) {
+            final routerProfile = entry.key;
+            final client = entry.value;
+            try {
+              final activeUsers = await client.getHotspotActiveUsers();
+              final hotspotUsers = await client.getHotspotUsers();
 
-        for (final hu in hotspotUsers) {
-          final name = hu['name']?.toString();
-          if (name == null || name.isEmpty || name.toLowerCase() == 'admin') continue;
+              final Map<String, Map<String, String>> activeMap = {};
+              for (final a in activeUsers) {
+                final u = a['user']?.toString().toUpperCase();
+                if (u != null && u.isNotEmpty) {
+                  activeMap[u] = a;
+                  seenActiveKeys.add(u);
+                }
+              }
 
-          final key = name.toUpperCase();
-          final password = hu['password']?.toString() ?? name;
-          final uptimeStr = hu['uptime']?.toString() ?? '0s';
-          final limitUptimeStr = hu['limit-uptime']?.toString() ?? '';
-          final bytesIn = int.tryParse(hu['bytes-in']?.toString() ?? '0') ?? 0;
-          final bytesOut = int.tryParse(hu['bytes-out']?.toString() ?? '0') ?? 0;
-          final uptimeSec = parseRouterOsUptimeSeconds(uptimeStr);
-          final limitSec = parseRouterOsUptimeSeconds(limitUptimeStr);
+              for (final hu in hotspotUsers) {
+                final name = hu['name']?.toString();
+                if (name == null || name.isEmpty || name.toLowerCase() == 'admin') continue;
 
-          final isActive = activeMap.containsKey(key);
-          final activeData = activeMap[key];
+                final key = name.toUpperCase();
+                seenHotspotUserKeys.add(key);
+                final password = hu['password']?.toString() ?? name;
+                final uptimeStr = hu['uptime']?.toString() ?? '0s';
+                final limitUptimeStr = hu['limit-uptime']?.toString() ?? '';
+                final bytesIn = int.tryParse(hu['bytes-in']?.toString() ?? '0') ?? 0;
+                final bytesOut = int.tryParse(hu['bytes-out']?.toString() ?? '0') ?? 0;
+                final uptimeSec = parseRouterOsUptimeSeconds(uptimeStr);
+                final limitSec = parseRouterOsUptimeSeconds(limitUptimeStr);
 
-          String status = 'unused';
-          if (isActive) {
-            status = 'in_use';
-          } else if (limitSec > 0 && uptimeSec >= limitSec) {
-            status = 'expired';
-          } else if (uptimeSec > 0) {
-            status = 'in_use';
-          }
+                final isActive = activeMap.containsKey(key);
+                final activeData = activeMap[key];
+                final activeUptimeStr = activeData?['uptime']?.toString() ?? uptimeStr;
+                final activeUptimeSec = parseRouterOsUptimeSeconds(activeUptimeStr);
+                final effectiveUptimeSec = activeUptimeSec > uptimeSec ? activeUptimeSec : uptimeSec;
 
-          final mac = activeData?['mac-address']?.toString() ?? hu['mac-address']?.toString();
-          final ip = activeData?['address']?.toString() ?? hu['address']?.toString();
-          final activeUptime = activeData?['uptime']?.toString() ?? uptimeStr;
+                String status = 'unused';
+                if (limitSec > 0 && effectiveUptimeSec >= limitSec) {
+                  status = 'expired';
+                } else if (isActive || effectiveUptimeSec > 0) {
+                  status = 'in_use';
+                }
 
-          if (consolidated.containsKey(key)) {
-            final existing = consolidated[key]!;
-            existing.isOnline = isActive;
-            // Do NOT resurrect already expired vouchers on router reboot
-            if (status == 'expired' || existing.isExpired) {
-              existing.status = 'expired';
-            } else if (existing.status != 'expired' && !existing.isExpired) {
-              if (status == 'in_use' || existing.status != 'in_use') {
-                existing.status = status;
+                final mac = activeData?['mac-address']?.toString() ?? hu['mac-address']?.toString();
+                final ip = activeData?['address']?.toString() ?? hu['address']?.toString();
+
+                if (consolidated.containsKey(key)) {
+                  final existing = consolidated[key]!;
+                  final prevStatus = existing.effectiveStatus;
+                  if (isActive) {
+                    existing.isOnline = true;
+                    existing.routerName = routerProfile.name;
+                  }
+                  // Do NOT resurrect already expired vouchers on router reboot
+                  if (status == 'expired' || existing.isExpired) {
+                    existing.status = 'expired';
+                    existing.isOnline = false;
+                  } else if (status == 'in_use') {
+                    existing.status = 'in_use';
+                    existing.usedAt ??= now.subtract(Duration(seconds: effectiveUptimeSec));
+                    final sessionExp = existing.usedAt!.add(Duration(seconds: existing.durationSeconds));
+                    if (existing.expiresAt == null || existing.expiresAt!.isAfter(sessionExp)) {
+                      existing.expiresAt = sessionExp;
+                    }
+                  }
+                  if (mac != null && mac.isNotEmpty && mac != '—') existing.mac = mac;
+                  if (ip != null && ip.isNotEmpty && ip != '—') existing.ip = ip;
+                  if (effectiveUptimeSec > 0 || existing.uptime == null) {
+                    existing.uptime = activeUptimeStr;
+                  }
+                  if (bytesIn > 0) existing.bytesIn = bytesIn;
+                  if (bytesOut > 0) existing.bytesOut = bytesOut;
+                  if (existing.password == null || existing.password!.isEmpty) {
+                    existing.password = password;
+                  }
+                  if (existing.effectiveStatus != prevStatus) {
+                    cloudSyncBatch.add(existing);
+                  }
+                } else {
+                  final usedAt = (status == 'in_use' || status == 'expired')
+                      ? now.subtract(Duration(seconds: effectiveUptimeSec))
+                      : null;
+                  final durSec = limitSec > 0 ? limitSec : 3600;
+                  consolidated[key] = VoucherRecord(
+                    code: name,
+                    password: password,
+                    planTitle: hu['profile']?.toString() ?? 'Hotspot Pass',
+                    price: '₦0',
+                    durationSeconds: durSec,
+                    createdAt: now.subtract(Duration(seconds: effectiveUptimeSec)),
+                    expiresAt: usedAt?.add(Duration(seconds: durSec)),
+                    usedAt: usedAt,
+                    status: status,
+                    isOnline: isActive && status != 'expired',
+                    mac: mac,
+                    ip: ip,
+                    uptime: activeUptimeStr,
+                    bytesIn: bytesIn,
+                    bytesOut: bytesOut,
+                    source: 'router',
+                    routerName: routerProfile.name,
+                  );
+                }
+              }
+            } finally {
+              if (mockClient == null) {
+                await client.close();
               }
             }
-            if (mac != null && mac.isNotEmpty && mac != '—') existing.mac = mac;
-            if (ip != null && ip.isNotEmpty && ip != '—') existing.ip = ip;
-            existing.uptime = activeUptime;
-            existing.bytesIn = bytesIn;
-            existing.bytesOut = bytesOut;
-            if (existing.password == null || existing.password!.isEmpty) {
-              existing.password = password;
+          }
+
+          // Mark records not in any router's active list as offline, and expire if past duration
+          for (final rec in consolidated.values) {
+            final key = rec.code.toUpperCase();
+            if (!seenActiveKeys.contains(key)) {
+              rec.isOnline = false;
             }
-          } else {
-            consolidated[key] = VoucherRecord(
-              code: name,
-              password: password,
-              planTitle: hu['profile']?.toString() ?? 'Hotspot Pass',
-              price: '₦0',
-              durationSeconds: limitSec > 0 ? limitSec : 3600,
-              createdAt: DateTime.now().subtract(Duration(seconds: uptimeSec)),
-              status: status,
-              isOnline: isActive,
-              mac: mac,
-              ip: ip,
-              uptime: activeUptime,
-              bytesIn: bytesIn,
-              bytesOut: bytesOut,
-              source: 'router',
-            );
+            if (rec.isExpired && rec.status != 'expired') {
+              rec.status = 'expired';
+              rec.isOnline = false;
+              cloudSyncBatch.add(rec);
+            } else if (rec.status == 'in_use' &&
+                rec.usedAt != null &&
+                !seenHotspotUserKeys.contains(key) &&
+                now.difference(rec.usedAt!).inSeconds >= rec.durationSeconds) {
+              rec.status = 'expired';
+              rec.isOnline = false;
+              cloudSyncBatch.add(rec);
+            }
           }
         }
-        await client.close();
+      } catch (routerErr) {
+        debugPrint('[VoucherHistoryService] Hardware sync note: $routerErr');
       }
-    } catch (routerErr) {
-      debugPrint('[VoucherHistoryService] Hardware sync note: $routerErr');
     }
+
+    if (cloudSyncBatch.isNotEmpty) {
+      await _syncRecordsToCloud(venueId, cloudSyncBatch);
     }
 
     // 2. Query Supabase Cloud Vouchers & Sessions
@@ -616,39 +718,54 @@ class VoucherHistoryService {
         final cloudStatus = vMap['status']?.toString().toUpperCase();
         final expiresAtStr = vMap['expiresAt']?.toString();
         final cloudExpiresAt = expiresAtStr != null ? DateTime.tryParse(expiresAtStr) : null;
-        final isPastExpiry = cloudExpiresAt != null && DateTime.now().isAfter(cloudExpiresAt);
-        final hasRedeemed = vMap['redeemedAt'] != null || vMap['firstLoginAt'] != null;
-
-        String status = 'unused';
-        if (cloudStatus == 'ACTIVE' || cloudStatus == 'REDEEMED' || cloudStatus == 'IN_USE' || hasRedeemed) {
-          status = isPastExpiry ? 'expired' : 'in_use';
-        } else if (cloudStatus == 'EXPIRED' || cloudStatus == 'CONSUMED' || cloudStatus == 'REVOKED' || isPastExpiry) {
-          status = 'expired';
-        }
-
         final sessions = List<Map<String, dynamic>>.from(vMap['sessions'] as List? ?? []);
         Map<String, dynamic>? latestSession;
         if (sessions.isNotEmpty) {
           latestSession = sessions.first;
         }
-        final isSessionActive = latestSession?['status']?.toString().toUpperCase() == 'ACTIVE';
-
-        final usedAtDt = DateTime.tryParse(vMap['redeemedAt']?.toString() ?? '') ??
+        final usedAtDt = DateTime.tryParse(vMap['firstLoginAt']?.toString() ?? '') ??
+            DateTime.tryParse(vMap['redeemedAt']?.toString() ?? '') ??
             (latestSession != null ? DateTime.tryParse(latestSession['startedAt']?.toString() ?? '') : null);
+        final sessionExpiry = usedAtDt?.add(Duration(seconds: durationSec));
+        final effectiveCloudExpiry = (sessionExpiry != null &&
+                (cloudExpiresAt == null || cloudExpiresAt.isAfter(sessionExpiry)))
+            ? sessionExpiry
+            : cloudExpiresAt;
+        final isPastExpiry = effectiveCloudExpiry != null && DateTime.now().isAfter(effectiveCloudExpiry);
+        final hasRedeemed = usedAtDt != null;
+
+        String status = 'unused';
+        if (cloudStatus == 'EXPIRED' || cloudStatus == 'CONSUMED' || cloudStatus == 'REVOKED' || isPastExpiry) {
+          status = 'expired';
+        } else if (cloudStatus == 'ACTIVE' || cloudStatus == 'REDEEMED' || cloudStatus == 'IN_USE' || hasRedeemed) {
+          status = 'in_use';
+        }
+
+        final isSessionActive = latestSession?['status']?.toString().toUpperCase() == 'ACTIVE';
         final sessionMac = latestSession?['mac']?.toString() ?? vMap['redeemedMac']?.toString();
         final sessionIp = latestSession?['ip']?.toString() ?? vMap['redeemedIp']?.toString();
+        final cloudPassword = vMap['password']?.toString();
+        final cloudSold = vMap['sold'] == true;
 
         if (consolidated.containsKey(key)) {
           final existing = consolidated[key]!;
-          if (cloudExpiresAt != null) existing.expiresAt ??= cloudExpiresAt;
+          if (effectiveCloudExpiry != null) {
+            if (existing.expiresAt == null || effectiveCloudExpiry.isBefore(existing.expiresAt!)) {
+              existing.expiresAt = effectiveCloudExpiry;
+            }
+          }
           if (existing.isExpired || status == 'expired') {
             existing.status = 'expired';
             existing.isOnline = false;
           } else if (status == 'in_use') {
             existing.status = 'in_use';
           }
-          if (isSessionActive && existing.status != 'expired') {
+          if (isSessionActive && existing.status != 'expired' && !existing.isOnline) {
             existing.isOnline = true;
+          }
+          if (cloudSold) existing.sold = true;
+          if (cloudPassword != null && cloudPassword.isNotEmpty && (existing.password == null || existing.password!.isEmpty)) {
+            existing.password = cloudPassword;
           }
           if (usedAtDt != null) existing.usedAt ??= usedAtDt;
           if (sessionMac != null && sessionMac.isNotEmpty && sessionMac != '—') {
@@ -664,19 +781,21 @@ class VoucherHistoryService {
         } else {
           consolidated[key] = VoucherRecord(
             code: code,
+            password: cloudPassword,
             planTitle: planName,
             price: '₦${priceMinor ~/ 100}',
             durationSeconds: durationSec,
             createdAt: DateTime.tryParse(vMap['issuedAt']?.toString() ?? '') ?? DateTime.now(),
-            expiresAt: cloudExpiresAt,
+            expiresAt: effectiveCloudExpiry,
             status: isPastExpiry ? 'expired' : status,
-            isOnline: isSessionActive && !isPastExpiry,
+            sold: cloudSold,
+            isOnline: isSessionActive && !isPastExpiry && status == 'in_use',
             usedAt: usedAtDt,
             mac: sessionMac,
             ip: sessionIp,
             bytesIn: (latestSession?['bytesIn'] as num?)?.toInt(),
             bytesOut: (latestSession?['bytesOut'] as num?)?.toInt(),
-            source: 'supabase',
+            source: vMap['source']?.toString() ?? 'supabase',
           );
         }
       }
@@ -757,20 +876,29 @@ class VoucherHistoryService {
         if (!isSuperAdmin) return;
       }
 
-      // 1. Fetch active users & configured accounts on MikroTik (dual-route: local IP -> cloud tunnel)
-      final client = await _getConnectedClient();
-      List<Map<String, String>> activeUsers = [];
-      List<Map<String, String>> hotspotUsers = [];
-      final bool routerConnected = client != null;
+      // 1. Fetch active users & configured accounts across ALL connected MikroTik routers
+      final clients = await _getConnectedClients();
+      final List<Map<String, String>> activeUsers = [];
+      final List<Map<String, String>> hotspotUsers = [];
+      final Map<String, String> activeRouterNames = {};
+      final bool routerConnected = clients.isNotEmpty;
 
-      if (client != null) {
+      for (final entry in clients) {
+        final routerName = entry.key.name;
+        final c = entry.value;
         try {
-          activeUsers = await client.getHotspotActiveUsers();
-          hotspotUsers = await client.getHotspotUsers();
+          final aList = await c.getHotspotActiveUsers();
+          for (final a in aList) {
+            final u = a['user']?.toString().toUpperCase();
+            if (u != null && u.isNotEmpty) activeRouterNames[u] = routerName;
+          }
+          activeUsers.addAll(aList);
+          hotspotUsers.addAll(await c.getHotspotUsers());
         } catch (_) {}
       }
 
       bool stateChanged = false;
+      final List<VoucherRecord> cloudChanged = [];
       final now = DateTime.now();
 
       // 2. Cross-reference active users with history (accurately backdating usedAt)
@@ -784,10 +912,14 @@ class VoucherHistoryService {
         }
 
         for (final record in history) {
-          final isCurrentlyOnline = activeCodeMap.containsKey(record.code.toUpperCase()) && record.status != 'expired';
+          final key = record.code.toUpperCase();
+          final isCurrentlyOnline = activeCodeMap.containsKey(key) && record.status != 'expired';
           if (record.isOnline != isCurrentlyOnline) {
             record.isOnline = isCurrentlyOnline;
             stateChanged = true;
+          }
+          if (isCurrentlyOnline && activeRouterNames.containsKey(key)) {
+            record.routerName = activeRouterNames[key];
           }
         }
 
@@ -806,9 +938,15 @@ class VoucherHistoryService {
                 record.status = 'in_use';
                 // Backdate usedAt based on actual router elapsed uptime
                 record.usedAt = now.subtract(Duration(seconds: uptimeSec));
+                final sessionExp = record.usedAt!.add(Duration(seconds: record.durationSeconds));
+                if (record.expiresAt == null || record.expiresAt!.isAfter(sessionExp)) {
+                  record.expiresAt = sessionExp;
+                }
                 record.mac = mac;
                 record.ip = ip;
+                record.uptime = uptimeStr;
                 stateChanged = true;
+                cloudChanged.add(record);
 
                 // In-app and device notification for owner
                 AppNotifier.instance.notify(
@@ -822,11 +960,13 @@ class VoucherHistoryService {
                 if (mac != '—' && (record.mac == null || record.mac!.isEmpty || record.mac == '—')) {
                   record.mac = mac;
                   stateChanged = true;
+                  cloudChanged.add(record);
                 }
                 if (ip != '—' && (record.ip == null || record.ip!.isEmpty || record.ip == '—')) {
                   record.ip = ip;
                   stateChanged = true;
                 }
+                if (uptimeStr.isNotEmpty) record.uptime = uptimeStr;
               }
             }
           }
@@ -836,7 +976,6 @@ class VoucherHistoryService {
       // 2b. Cloud fallback: router unreachable (wrong target, offline box,
       // or operator on mobile data) — confirm usage via cloud records so
       // retrieval keeps working and used vouchers still expire on schedule.
-      // MAC is usually empty at sale time, so verify by voucher code too.
       if (!routerConnected) {
         try {
           final venueId = currentVenue?['id']?.toString();
@@ -863,6 +1002,7 @@ class VoucherHistoryService {
               } else {
                 record.usedAt = record.usedAt ?? now;
               }
+              record.expiresAt = record.usedAt!.add(Duration(seconds: record.durationSeconds));
               stateChanged = true;
               AppNotifier.instance.notify(
                 type: NotifyType.info,
@@ -877,29 +1017,32 @@ class VoucherHistoryService {
       }
 
       // 2c. Re-push vouchers that never landed on the router (sold as
-      // "cloud-confirmed" while the box was unreachable). Without this they
-      // exist in history/cloud but login fails at the captive portal.
+      // "cloud-confirmed" while the box was unreachable) across all connected routers.
       if (routerConnected) {
         for (final record in history) {
           if (record.provisioned || record.status == 'expired') continue;
-          try {
-            final ok = await client.createHotspotUser(
-              code: record.code,
-              pass: record.effectivePassword,
-              profile: RouterDiscoveryService.profileForDuration(record.durationSeconds),
-              sessionTimeoutSeconds: record.durationSeconds,
-              sharedUsers: 1,
-              comment: 'wavepass-provisioned',
-            );
-            if (ok) {
-              record.provisioned = true;
-              stateChanged = true;
-            }
-          } catch (_) {}
+          bool pushedAny = false;
+          for (final entry in clients) {
+            try {
+              final ok = await entry.value.createHotspotUser(
+                code: record.code,
+                pass: record.effectivePassword,
+                profile: RouterDiscoveryService.profileForDuration(record.durationSeconds),
+                sessionTimeoutSeconds: record.durationSeconds,
+                sharedUsers: 1,
+                comment: 'wavepass-provisioned',
+              );
+              if (ok) pushedAny = true;
+            } catch (_) {}
+          }
+          if (pushedAny) {
+            record.provisioned = true;
+            stateChanged = true;
+          }
         }
       }
 
-      // 3. Detect expired vouchers from elapsed duration or expiresAt date and delete from hardware
+      // 3. Detect expired vouchers from elapsed duration or expiresAt date and delete from all routers
       for (final record in history) {
         if (record.status != 'expired') {
           bool shouldExpire = false;
@@ -916,6 +1059,7 @@ class VoucherHistoryService {
             record.status = 'expired';
             record.isOnline = false;
             stateChanged = true;
+            cloudChanged.add(record);
 
             // Notify owner of expiration
             AppNotifier.instance.notify(
@@ -926,15 +1070,17 @@ class VoucherHistoryService {
               reference: 'VOUCHER_EXPIRED:${record.code}',
             );
 
-            // Remove expired user from router hardware
+            // Remove expired user from all connected routers
             if (routerConnected) {
-              try {
-                await client.disconnectActiveUser(record.code);
-                await client.removeHotspotUser(record.code);
-                if (record.mac != null && record.mac!.isNotEmpty && record.mac != '—') {
-                  await client.removeIpBinding(record.mac!);
-                }
-              } catch (_) {}
+              for (final entry in clients) {
+                try {
+                  await entry.value.disconnectActiveUser(record.code);
+                  await entry.value.removeHotspotUser(record.code);
+                  if (record.mac != null && record.mac!.isNotEmpty && record.mac != '—') {
+                    await entry.value.removeIpBinding(record.mac!);
+                  }
+                } catch (_) {}
+              }
             }
           }
         }
@@ -956,16 +1102,19 @@ class VoucherHistoryService {
             final currentSec = parseRouterOsUptimeSeconds(currentUptime);
 
             if (limitSec > 0 && currentSec >= limitSec) {
-              try {
-                await client.disconnectActiveUser(uName);
-                await client.removeHotspotUser(uName);
-              } catch (_) {}
+              for (final entry in clients) {
+                try {
+                  await entry.value.disconnectActiveUser(uName);
+                  await entry.value.removeHotspotUser(uName);
+                } catch (_) {}
+              }
 
               for (final record in history) {
                 if (record.code.toUpperCase() == uName.toUpperCase() && record.status != 'expired') {
                   record.status = 'expired';
                   record.isOnline = false;
                   stateChanged = true;
+                  cloudChanged.add(record);
                   AppNotifier.instance.notify(
                     type: NotifyType.warning,
                     title: 'Voucher Expired',
@@ -974,9 +1123,11 @@ class VoucherHistoryService {
                     reference: 'VOUCHER_EXPIRED:${record.code}',
                   );
                   if (record.mac != null && record.mac!.isNotEmpty && record.mac != '—') {
-                    try {
-                      await client.removeIpBinding(record.mac!);
-                    } catch (_) {}
+                    for (final entry in clients) {
+                      try {
+                        await entry.value.removeIpBinding(record.mac!);
+                      } catch (_) {}
+                    }
                   }
                 }
               }
@@ -987,7 +1138,9 @@ class VoucherHistoryService {
                     record.status == 'unused') {
                   record.status = 'in_use';
                   record.usedAt = now.subtract(Duration(seconds: currentSec));
+                  record.expiresAt = record.usedAt!.add(Duration(seconds: record.durationSeconds));
                   stateChanged = true;
+                  cloudChanged.add(record);
                   AppNotifier.instance.notify(
                     type: NotifyType.success,
                     title: 'Voucher In Use',
@@ -1002,24 +1155,32 @@ class VoucherHistoryService {
         }
       }
 
-      // 5. Purge any remaining expired vouchers in history from router
+      // 5. Purge any remaining expired vouchers in history from all connected routers
       if (routerConnected) {
         for (final record in history) {
           if (record.status == 'expired') {
-            try {
-              await client.removeHotspotUser(record.code);
-              if (record.mac != null && record.mac!.isNotEmpty && record.mac != '—') {
-                await client.removeIpBinding(record.mac!);
-              }
-            } catch (_) {}
+            for (final entry in clients) {
+              try {
+                await entry.value.removeHotspotUser(record.code);
+                if (record.mac != null && record.mac!.isNotEmpty && record.mac != '—') {
+                  await entry.value.removeIpBinding(record.mac!);
+                }
+              } catch (_) {}
+            }
           }
         }
       }
 
-      if (client != null) {
-        try {
-          await client.close();
-        } catch (_) {}
+      if (mockClient == null) {
+        for (final entry in clients) {
+          try {
+            await entry.value.close();
+          } catch (_) {}
+        }
+      }
+
+      if (cloudChanged.isNotEmpty) {
+        await _syncRecordsToCloud(effectiveVenueId, cloudChanged);
       }
 
       if (stateChanged) {
@@ -1032,23 +1193,28 @@ class VoucherHistoryService {
     }
   }
 
-  /// Manually marks a voucher as expired and removes it from router
+  /// Manually marks a voucher as expired and removes it from all connected routers & cloud
   Future<void> expireVoucher(String code) async {
     final history = await getHistory();
     String? mac;
+    VoucherRecord? matched;
     for (final v in history) {
       if (v.code.toUpperCase() == code.toUpperCase()) {
         v.status = 'expired';
         v.isOnline = false;
         mac = v.mac;
+        matched = v;
         break;
       }
     }
     await _saveHistory(history);
 
-    // Sync expiry state to Supabase
+    // Sync expiry state to Backend & Supabase so wavepass-cloud-sync never resurrects it
+    final vid = VenueStateService.instance.currentVenueId;
+    if (matched != null) {
+      await _syncRecordsToCloud(vid, [matched]);
+    }
     if (SupabaseService.isInitialized) {
-      final vid = VenueStateService.instance.currentVenueId;
       final norm = code.trim().toUpperCase().replaceAll(' ', '');
       if (vid != null) {
         SupabaseService.instance.client.from('Voucher').update({
@@ -1059,19 +1225,23 @@ class VoucherHistoryService {
     }
 
     try {
-      final client = await _getConnectedClient();
-      if (client != null) {
-        await client.disconnectActiveUser(code);
-        await client.removeHotspotUser(code);
-        if (mac != null && mac.isNotEmpty && mac != '—') {
-          await client.removeIpBinding(mac);
+      final clients = await _getConnectedClients();
+      for (final entry in clients) {
+        try {
+          await entry.value.disconnectActiveUser(code);
+          await entry.value.removeHotspotUser(code);
+          if (mac != null && mac.isNotEmpty && mac != '—') {
+            await entry.value.removeIpBinding(mac);
+          }
+        } catch (_) {}
+        if (mockClient == null) {
+          await entry.value.close();
         }
-        await client.close();
       }
     } catch (_) {}
   }
 
-  /// Purges all expired vouchers from storage and router hardware, keeping the history clean
+  /// Purges all expired vouchers from storage and all connected router hardware, keeping history clean
   Future<int> purgeExpiredVouchers() async {
     final history = await getHistory();
     final expired = history.where((v) => v.effectiveStatus == 'expired').toList();
@@ -1080,20 +1250,25 @@ class VoucherHistoryService {
     history.removeWhere((v) => v.effectiveStatus == 'expired');
     await _saveHistory(history);
 
-    // Clean up hardware
+    // Sync EXPIRED status to cloud before removing locally
+    await _syncRecordsToCloud(VenueStateService.instance.currentVenueId, expired);
+
+    // Clean up across ALL connected routers
     try {
-      final client = await _getConnectedClient();
-      if (client != null) {
+      final clients = await _getConnectedClients();
+      for (final entry in clients) {
         for (final v in expired) {
           try {
-            await client.disconnectActiveUser(v.code);
-            await client.removeHotspotUser(v.code);
+            await entry.value.disconnectActiveUser(v.code);
+            await entry.value.removeHotspotUser(v.code);
             if (v.mac != null && v.mac!.isNotEmpty && v.mac != '—') {
-              await client.removeIpBinding(v.mac!);
+              await entry.value.removeIpBinding(v.mac!);
             }
           } catch (_) {}
         }
-        await client.close();
+        if (mockClient == null) {
+          await entry.value.close();
+        }
       }
     } catch (_) {}
 

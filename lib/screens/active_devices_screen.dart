@@ -111,16 +111,46 @@ class _ActiveDevicesScreenState extends State<ActiveDevicesScreen> {
         }
       }
 
-      // 2. Fetch live RouterOS active sessions from hardware (dual-probe LAN then tunnel)
+      // 2. Fetch live RouterOS active sessions across ALL connected MikroTik routers on this account
       List<Map<String, dynamic>> hwUsers = [];
-      try {
-        hwUsers = await RouterDiscoveryService.fetchActiveHotspotUsers(
-          ip: localIp,
-          username: user,
-          password: pass,
-          endpoint: null,
-        );
-      } catch (_) {}
+      final savedRouters = await RouterDiscoveryService.loadRouters();
+      if (savedRouters.length > 1) {
+        final perRouterLists = await Future.wait(savedRouters.map((r) async {
+          try {
+            var users = await RouterDiscoveryService.fetchActiveHotspotUsers(
+              ip: r.localIp,
+              username: r.username,
+              password: r.password,
+              endpoint: null,
+            );
+            if (users.isEmpty && r.tunnelEndpoint != null && r.tunnelEndpoint!.isNotEmpty) {
+              users = await RouterDiscoveryService.fetchActiveHotspotUsers(
+                ip: r.localIp,
+                username: r.username,
+                password: r.password,
+                endpoint: r.tunnelEndpoint,
+              );
+            }
+            return users.map((u) => {...u, '_routerName': r.name}).toList();
+          } catch (_) {
+            return <Map<String, dynamic>>[];
+          }
+        }));
+        for (final list in perRouterLists) {
+          hwUsers.addAll(list);
+        }
+      }
+
+      if (hwUsers.isEmpty) {
+        try {
+          hwUsers = await RouterDiscoveryService.fetchActiveHotspotUsers(
+            ip: localIp,
+            username: user,
+            password: pass,
+            endpoint: null,
+          );
+        } catch (_) {}
+      }
 
       // If localIp failed or returned empty, probe the device's current Wi-Fi gateway
       if (hwUsers.isEmpty) {

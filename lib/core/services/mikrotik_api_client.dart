@@ -503,7 +503,8 @@ class MikrotikApiClient {
         '=name=wavepass-profile',
         '=dns-name=wavepass.local',
         '=html-directory=hotspot',
-        '=login-by=mac,mac-cookie,http-chap,http-pap,trial',
+        '=login-by=mac-cookie,cookie,http-chap,http-pap,trial',
+        '=http-cookie-lifetime=3d',
         '=trial-user-profile=wp-payment-trial',
         '=trial-uptime=2m/24h',
         if (localIp != null && localIp.isNotEmpty)
@@ -511,7 +512,7 @@ class MikrotikApiClient {
       ]);
       results['profile'] = true;
     } catch (e) {
-      // Profile might already exist; update it with dns-name
+      // Profile might already exist; update it with dns-name and cookie auto-rejoin
       try {
         final existing = await executeSentence([
           '/ip/hotspot/profile/print',
@@ -525,7 +526,8 @@ class MikrotikApiClient {
               '=.id=$id',
               '=dns-name=wavepass.local',
               '=html-directory=hotspot',
-              '=login-by=http-pap,http-chap,mac-cookie,trial',
+              '=login-by=mac-cookie,cookie,http-chap,http-pap,trial',
+              '=http-cookie-lifetime=3d',
               '=trial-user-profile=wp-payment-trial',
               '=trial-uptime=2m/24h',
             ]);
@@ -611,11 +613,17 @@ class MikrotikApiClient {
 
     // 4b. Configure DHCP server lease time to 1d to avoid IP churn and duplicate host table entries
     try {
-      await executeSentence([
-        '/ip/dhcp-server/set',
-        '=[find]',
-        '=lease-time=1d',
-      ]);
+      final dhcpServers = await executeSentence(['/ip/dhcp-server/print']);
+      for (final ds in dhcpServers) {
+        final id = ds['.id'];
+        if (id != null) {
+          await executeSentence([
+            '/ip/dhcp-server/set',
+            '=.id=$id',
+            '=lease-time=1d',
+          ]);
+        }
+      }
     } catch (_) {}
 
     // 5. Standard Duration User Profiles (with hard session-timeout & keepalives)
@@ -668,7 +676,7 @@ class MikrotikApiClient {
         } catch (_) {}
       }
     }
-    // Enforce shared-users=2, on-login, add-mac-cookie, keepalives, and idle timeout on 'default' user profile as well
+    // Enforce shared-users=2, on-login, add-mac-cookie, keepalives, and idle-timeout=none on 'default' user profile as well
     try {
       final defProfiles = await executeSentence([
         '/ip/hotspot/user/profile/print',
@@ -681,8 +689,8 @@ class MikrotikApiClient {
             '/ip/hotspot/user/profile/set',
             '=.id=$defId',
             '=shared-users=2',
-            '=keepalive-timeout=2m',
-            '=idle-timeout=5m',
+            '=keepalive-timeout=10m',
+            '=idle-timeout=none',
             '=status-autorefresh=1m',
             '=add-mac-cookie=yes',
             '=mac-cookie-timeout=3d',
@@ -870,11 +878,14 @@ class MikrotikApiClient {
         final profiles = await executeSentence(['/ip/hotspot/user/profile/print']);
         for (final p in profiles) {
           final id = p['.id'];
-          if (id != null) {
+          final name = p['name'] ?? '';
+          if (id != null && name != 'wp-payment-trial') {
             await executeSentence([
               '/ip/hotspot/user/profile/set',
               '=.id=$id',
               '=shared-users=2',
+              '=keepalive-timeout=10m',
+              '=idle-timeout=none',
               '=add-mac-cookie=yes',
               '=mac-cookie-timeout=3d',
               '=on-login=${RouterDiscoveryService.onLoginScript}',
@@ -906,7 +917,7 @@ class MikrotikApiClient {
         debugPrint('[MikrotikApiClient] enforceNoSharing profiles error: $e');
       }
 
-      // 2. Hotspot Server Profiles: login-by, trial
+      // 2. Hotspot Server Profiles: login-by with mac-cookie + http-cookie + trial
       try {
         final srvProfiles = await executeSentence(['/ip/hotspot/profile/print']);
         for (final sp in srvProfiles) {
@@ -915,7 +926,8 @@ class MikrotikApiClient {
             await executeSentence([
               '/ip/hotspot/profile/set',
               '=.id=$id',
-              '=login-by=http-pap,http-chap,mac-cookie,trial',
+              '=login-by=mac-cookie,cookie,http-chap,http-pap,trial',
+              '=http-cookie-lifetime=3d',
               '=trial-user-profile=wp-payment-trial',
               '=trial-uptime=2m/24h',
             ]);
@@ -945,11 +957,17 @@ class MikrotikApiClient {
 
       // 2c. DHCP Server lease time: 1d (prevents IP churn and duplicate host table entries)
       try {
-        await executeSentence([
-          '/ip/dhcp-server/set',
-          '=[find]',
-          '=lease-time=1d',
-        ]);
+        final dhcpServers = await executeSentence(['/ip/dhcp-server/print']);
+        for (final ds in dhcpServers) {
+          final id = ds['.id'];
+          if (id != null) {
+            await executeSentence([
+              '/ip/dhcp-server/set',
+              '=.id=$id',
+              '=lease-time=1d',
+            ]);
+          }
+        }
       } catch (e) {
         debugPrint('[MikrotikApiClient] enforceNoSharing dhcp error: $e');
       }

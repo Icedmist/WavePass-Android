@@ -156,10 +156,9 @@ void main() {
         '087e2f20-899e-419e-8af2-b8978f8cb70b',
       );
 
-      // Verify URL construction sends both &mac= and &q=
-      expect(html.contains("if (devMac) autoUrl += '&mac=' + encodeURIComponent(devMac);"), isTrue);
-      expect(html.contains("if (savedV) autoUrl += '&q=' + encodeURIComponent(savedV);"), isTrue);
-      // Ensure the old 'else if (savedV)' bug that starved saved vouchers on MikroTik is eliminated
+      // Verify URL construction queries backend retrieve-voucher with venueId and MAC
+      expect(html.contains("retrieve-voucher?venueId="), isTrue);
+      expect(html.contains("&mac=' + encodeURIComponent(devMac)"), isTrue);
       expect(html.contains("else if (savedV) autoUrl += '&q='"), isFalse);
     });
 
@@ -275,8 +274,8 @@ void main() {
     });
   });
 
-  group('Issue #193: Resilient Portal Auto-Rejoin & Supabase Direct Query Tests', () {
-    test('generateLoginHtml performs instant local auto-rejoin when saved voucher exists', () {
+  group('Issue #193: Resilient Portal Auto-Rejoin & Backend Retrieve Query Tests', () {
+    test('generateLoginHtml performs instant local auto-rejoin and backend MAC lookup fallback', () {
       final html = RouterSetupScreen.generateLoginHtml(
         'Apex Lounge',
         'apex-lounge',
@@ -294,9 +293,9 @@ void main() {
       expect(html.contains('executeLogin(savedV, savedV);'), isTrue);
       expect(html.contains('executeLogin(savedU, savedP);'), isTrue);
 
-      // Verify direct Supabase REST query fallback for MAC-only ephemeral browsers
-      expect(html.contains('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?venueId=eq.'), isTrue);
-      expect(html.contains('&redeemedMac=ilike.'), isTrue);
+      // Verify backend retrieve-voucher query for MAC-only ephemeral browsers (resolves UUID & slug + custom passwords)
+      expect(html.contains('https://api.nexawavepass.com/api/v1/portal/retrieve-voucher?venueId='), isTrue);
+      expect(html.contains('var vPass = data.password || vCode;'), isTrue);
 
       // Verify dead voucher cleanup on uptime limit or expiration error
       expect(html.contains("localStorage.removeItem('wp-active-voucher');"), isTrue);
@@ -304,8 +303,8 @@ void main() {
     });
   });
 
-  group('Issue #196: Captive Portal MAC Binding & Live Supabase Notification Sync Tests', () {
-    test('generateLoginHtml binds redeemedMac and posts notification on submitVoucher', () {
+  group('Issue #196 & #210: Captive Portal MAC Binding & Backend Voucher-Login Sync Tests', () {
+    test('generateLoginHtml calls keepalive backend /portal/voucher-login on submitVoucher before form submit', () {
       final html = RouterSetupScreen.generateLoginHtml(
         'Flagship Lounge',
         'flagship',
@@ -319,41 +318,25 @@ void main() {
         '9a8fa6f7-4e94-4579-84ad-cb76312af80b',
       );
 
-      // Verify submitVoucher binds device MAC to Supabase
-      expect(html.contains("fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?displayCodeEnc=eq.' + encodeURIComponent(v)"), isTrue);
-      expect(html.contains("patchBody.redeemedMac = devMac;"), isTrue);
-      expect(html.contains("status: 'ACTIVE'"), isTrue);
+      // Verify submitVoucher awaits/notifies backend voucher-login with keepalive so form.submit() never aborts it
+      expect(html.contains("https://api.nexawavepass.com/api/v1/portal/voucher-login"), isTrue);
+      expect(html.contains("notifyCloudVoucherLogin(v, function()"), isTrue);
+      expect(html.contains("keepalive: true"), isTrue);
 
-      // Verify submitVoucher pushes live notification to Supabase Notification table
-      expect(html.contains("fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Notification'"), isTrue);
-      expect(html.contains("type: 'VOUCHER'"), isTrue);
-      expect(html.contains("reference: 'VOUCHER_IN_USE:'"), isTrue);
-
-      // Verify auto-rejoin query includes GENERATED, ACTIVE, and REDEEMED statuses
-      expect(html.contains("&status=in.(ACTIVE,REDEEMED,GENERATED)"), isTrue);
-
-      // Verify expired error marks voucher EXPIRED in Supabase
+      // Verify expired error marks voucher EXPIRED in cloud
       expect(html.contains("body: JSON.stringify({ status: 'EXPIRED'"), isTrue);
     });
 
-    test('generateStatusHtml binds MAC and dispatches Supabase notification with venue UUID', () {
+    test('generateStatusHtml calls idempotent backend /portal/voucher-login with venue UUID', () {
       final statusHtml = RouterSetupScreen.generateStatusHtml(
         'Flagship Lounge',
         'flagship',
         '9a8fa6f7-4e94-4579-84ad-cb76312af80b',
       );
 
-      // Verify status.html binds voucher and device MAC
-      expect(statusHtml.contains("fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?displayCodeEnc=eq.' + encodeURIComponent(u)"), isTrue);
-      expect(statusHtml.contains("patchBody.redeemedMac = cleanMac;"), isTrue);
-      expect(statusHtml.contains("patchBody.redeemedIp = cleanIp;"), isTrue);
-
-      // Verify status.html pushes notification to Supabase Notification table with safe venue UUID
-      expect(statusHtml.contains("fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Notification'"), isTrue);
+      expect(statusHtml.contains("https://api.nexawavepass.com/api/v1/portal/voucher-login"), isTrue);
       expect(statusHtml.contains('var venueId = "9a8fa6f7-4e94-4579-84ad-cb76312af80b";'), isTrue);
-      expect(statusHtml.contains("venueId: venueId,"), isTrue);
-      expect(statusHtml.contains("type: 'VOUCHER'"), isTrue);
-      expect(statusHtml.contains("title: 'Pass Active: ' + u"), isTrue);
+      expect(statusHtml.contains("keepalive: true"), isTrue);
     });
   });
 }

@@ -8,6 +8,130 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'wavepass_api.dart';
 import 'mikrotik_api_client.dart';
 import 'user_app_state_service.dart';
+import 'venue_state_service.dart';
+
+/// Represents a MikroTik router configured under the user's account/venue.
+/// Multiple [RouterProfile] entries can be linked to the same account so
+/// operators can manage multi-AP / multi-branch sites from one WavePass login.
+class RouterProfile {
+  final String id;
+  final String name;
+  final String localIp;
+  final String? tunnelEndpoint;
+  final String username;
+  final String password;
+  final String? venueId;
+  final String? rosVersion;
+  final String status; // 'ONLINE' | 'OFFLINE'
+  final String? lastSeen;
+
+  const RouterProfile({
+    required this.id,
+    required this.name,
+    required this.localIp,
+    this.tunnelEndpoint,
+    this.username = 'admin',
+    this.password = '',
+    this.venueId,
+    this.rosVersion,
+    this.status = 'OFFLINE',
+    this.lastSeen,
+  });
+
+  String get effectiveEndpoint {
+    final t = tunnelEndpoint?.trim() ?? '';
+    if (t.isNotEmpty) return t;
+    final ip = localIp.trim();
+    if (ip.startsWith('http://') || ip.startsWith('https://') || ip.startsWith('api://')) {
+      return ip;
+    }
+    return 'http://$ip';
+  }
+
+  String get connectionMode => (tunnelEndpoint != null && tunnelEndpoint!.trim().isNotEmpty) ? 'tunnel' : 'local';
+
+  RouterProfile copyWith({
+    String? id,
+    String? name,
+    String? localIp,
+    String? tunnelEndpoint,
+    String? username,
+    String? password,
+    String? venueId,
+    String? rosVersion,
+    String? status,
+    String? lastSeen,
+  }) {
+    return RouterProfile(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      localIp: localIp ?? this.localIp,
+      tunnelEndpoint: tunnelEndpoint ?? this.tunnelEndpoint,
+      username: username ?? this.username,
+      password: password ?? this.password,
+      venueId: venueId ?? this.venueId,
+      rosVersion: rosVersion ?? this.rosVersion,
+      status: status ?? this.status,
+      lastSeen: lastSeen ?? this.lastSeen,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'localIp': localIp,
+        'tunnelEndpoint': tunnelEndpoint ?? '',
+        'username': username,
+        'password': password,
+        'venueId': venueId,
+        'rosVersion': rosVersion,
+        'status': status,
+        'lastSeen': lastSeen,
+      };
+
+  factory RouterProfile.fromJson(Map<String, dynamic> json) {
+    final rawEndpoint = json['endpoint']?.toString() ?? '';
+    var rawLocalIp = json['localIp']?.toString().trim() ?? '';
+    var rawTunnel = json['tunnelEndpoint']?.toString().trim() ?? '';
+
+    if (rawLocalIp.isEmpty && rawEndpoint.isNotEmpty) {
+      final isTunnel = rawEndpoint.contains('tunnel') || rawEndpoint.contains('nexawavepass.com');
+      if (isTunnel) {
+        if (rawTunnel.isEmpty) rawTunnel = rawEndpoint;
+        rawLocalIp = '192.168.88.1';
+      } else {
+        rawLocalIp = rawEndpoint
+            .replaceAll('http://', '')
+            .replaceAll('https://', '')
+            .replaceAll('api://', '')
+            .split('/')
+            .first;
+      }
+    }
+    if (rawLocalIp.isEmpty || RouterDiscoveryService.isForbiddenIspGateway(rawLocalIp)) {
+      rawLocalIp = '192.168.88.1';
+    }
+
+    return RouterProfile(
+      id: (json['id']?.toString().trim().isNotEmpty == true)
+          ? json['id'].toString().trim()
+          : 'router_${DateTime.now().millisecondsSinceEpoch}',
+      name: (json['name']?.toString().trim().isNotEmpty == true)
+          ? json['name'].toString().trim()
+          : 'MikroTik Gateway',
+      localIp: rawLocalIp,
+      tunnelEndpoint: rawTunnel.isNotEmpty ? rawTunnel : null,
+      username: (json['username']?.toString().trim().isNotEmpty == true)
+          ? json['username'].toString().trim()
+          : 'admin',
+      password: json['password']?.toString() ?? '',
+      venueId: json['venueId']?.toString(),
+      rosVersion: json['rosVersion']?.toString(),
+      status: (json['status']?.toString().toUpperCase() == 'ONLINE') ? 'ONLINE' : 'OFFLINE',
+      lastSeen: json['lastSeen']?.toString(),
+    );
+  }
+}
 
 class DiscoveredRouter {
   final String ip;
@@ -74,11 +198,292 @@ class RouterDualConnectionStatus {
 }
 
 class RouterDiscoveryService {
-  // Preference keys for persistent router configuration
+  // Preference keys for persistent router configuration (single + multi-MikroTik)
   static const String keyRouterLocalIp = 'wavepass_router_local_ip';
   static const String keyRouterTunnelEndpoint = 'wavepass_router_tunnel_endpoint';
   static const String keyRouterUsername = 'wavepass_router_username';
   static const String keyRouterPassword = 'wavepass_router_password';
+  static const String keyRoutersList = 'wavepass_routers_list_v1';
+  static const String keyActiveRouterId = 'wavepass_active_router_id';
+
+  static final ValueNotifier<List<RouterProfile>> routersNotifier =
+      ValueNotifier<List<RouterProfile>>([]);
+  static final ValueNotifier<String?> activeRouterIdNotifier =
+      ValueNotifier<String?>(null);
+
+  /// Loads all MikroTik routers linked to the current account/venue.
+  /// Automatically migrates legacy single-router SharedPreferences on first load.
+  static Future<List<RouterProfile>> loadRouters({bool syncBackend = false}) async {
+    final prefs = await SharedPreferences.getInstance();
+    final List<RouterProfile> list = [];
+
+    final raw = prefs.getString(keyRoutersList);
+    if (raw != null && raw.isNotEmpty && raw != '[]') {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is Map) {
+              list.add(RouterProfile.fromJson(Map<String, dynamic>.from(item)));
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Migrate legacy single-router config if multi-router list is empty
+    if (list.isEmpty) {
+      final legacyIp = prefs.getString(keyRouterLocalIp);
+      final legacyTunnel = prefs.getString(keyRouterTunnelEndpoint);
+      final legacyUser = prefs.getString(keyRouterUsername) ?? 'admin';
+      final legacyPass = prefs.getString(keyRouterPassword) ?? '';
+      if ((legacyIp != null && legacyIp.isNotEmpty && !isForbiddenIspGateway(legacyIp)) ||
+          (legacyTunnel != null && legacyTunnel.isNotEmpty)) {
+        list.add(RouterProfile(
+          id: 'primary-router',
+          name: 'Primary MikroTik',
+          localIp: (legacyIp != null && !isForbiddenIspGateway(legacyIp)) ? legacyIp : '192.168.88.1',
+          tunnelEndpoint: (legacyTunnel != null && legacyTunnel.isNotEmpty) ? legacyTunnel : null,
+          username: legacyUser,
+          password: legacyPass,
+          venueId: VenueStateService.instance.currentVenueId,
+        ));
+      }
+    }
+
+    // Optionally merge routers stored in Backend DB for this venue
+    if (syncBackend) {
+      final venueId = VenueStateService.instance.currentVenueId ??
+          prefs.getString(VenueStateService.keyVenueId) ??
+          prefs.getString(VenueStateService.keyLastKnownVenueId);
+      if (venueId != null && venueId.isNotEmpty) {
+        try {
+          final remote = await WavePassApi.instance.listRouters(venueId: venueId);
+          for (final r in remote) {
+            if (r is! Map) continue;
+            final map = Map<String, dynamic>.from(r);
+            final ep = map['endpoint']?.toString() ?? '';
+            if (ep.contains('localhost') || ep.contains('127.0.0.1')) continue;
+            final parsed = RouterProfile.fromJson(map);
+            final idx = list.indexWhere((e) =>
+                e.id == parsed.id ||
+                (e.localIp == parsed.localIp &&
+                    (e.tunnelEndpoint ?? '') == (parsed.tunnelEndpoint ?? '') &&
+                    e.name.toLowerCase() == parsed.name.toLowerCase()));
+            if (idx >= 0) {
+              final existing = list[idx];
+              list[idx] = existing.copyWith(
+                id: parsed.id,
+                name: existing.name == 'Primary MikroTik' ? parsed.name : existing.name,
+                status: parsed.status,
+                rosVersion: parsed.rosVersion ?? existing.rosVersion,
+                lastSeen: parsed.lastSeen ?? existing.lastSeen,
+                username: existing.username.isNotEmpty ? existing.username : parsed.username,
+                password: existing.password.isNotEmpty ? existing.password : parsed.password,
+                venueId: parsed.venueId ?? existing.venueId,
+              );
+            } else {
+              list.add(parsed);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    String? activeId = prefs.getString(keyActiveRouterId);
+    if (list.isNotEmpty && (activeId == null || !list.any((r) => r.id == activeId))) {
+      activeId = list.first.id;
+      await prefs.setString(keyActiveRouterId, activeId);
+    }
+
+    await _persistLocalRouters(list, activeId: activeId);
+    return list;
+  }
+
+  static Future<void> _persistLocalRouters(List<RouterProfile> list, {String? activeId}) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(keyRoutersList, jsonEncode(list.map((r) => r.toJson()).toList()));
+    String? effectiveActiveId = activeId ?? prefs.getString(keyActiveRouterId);
+    if (list.isNotEmpty && (effectiveActiveId == null || !list.any((r) => r.id == effectiveActiveId))) {
+      effectiveActiveId = list.first.id;
+    }
+    if (effectiveActiveId != null) {
+      await prefs.setString(keyActiveRouterId, effectiveActiveId);
+      final active = list.where((r) => r.id == effectiveActiveId).firstOrNull;
+      if (active != null) {
+        if (!isForbiddenIspGateway(active.localIp)) {
+          await prefs.setString(keyRouterLocalIp, active.localIp);
+        }
+        await prefs.setString(keyRouterUsername, active.username);
+        await prefs.setString(keyRouterPassword, active.password);
+        await prefs.setString(keyRouterTunnelEndpoint, active.tunnelEndpoint ?? '');
+      }
+    }
+    routersNotifier.value = List<RouterProfile>.unmodifiable(list);
+    activeRouterIdNotifier.value = effectiveActiveId;
+  }
+
+  /// Returns the currently selected active router (or default fallback).
+  static Future<RouterProfile> getActiveRouter() async {
+    final list = await loadRouters();
+    final activeId = activeRouterIdNotifier.value;
+    if (list.isNotEmpty) {
+      return list.firstWhere((r) => r.id == activeId, orElse: () => list.first);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    return RouterProfile(
+      id: 'primary-router',
+      name: 'Primary MikroTik',
+      localIp: await effectiveRouterTarget(),
+      tunnelEndpoint: prefs.getString(keyRouterTunnelEndpoint),
+      username: prefs.getString(keyRouterUsername) ?? 'admin',
+      password: prefs.getString(keyRouterPassword) ?? '',
+      venueId: VenueStateService.instance.currentVenueId,
+    );
+  }
+
+  /// Adds or updates a MikroTik router on the current account/venue and syncs to cloud + backend.
+  static Future<RouterProfile> saveRouter(
+    RouterProfile router, {
+    bool setActive = false,
+    bool syncCloud = true,
+  }) async {
+    if (isForbiddenIspGateway(router.localIp)) {
+      throw ArgumentError('${router.localIp} is a blacklisted upstream ISP gateway.');
+    }
+
+    final list = List<RouterProfile>.from(await loadRouters());
+    RouterProfile saved = router;
+
+    // Sync with Backend Router table if venueId is available
+    final venueId = router.venueId ?? VenueStateService.instance.currentVenueId;
+    if (syncCloud && venueId != null && venueId.isNotEmpty) {
+      try {
+        final isBackendUuid = router.id.contains('-') &&
+            !router.id.startsWith('router_') &&
+            router.id != 'primary-router';
+        Map<String, dynamic> res;
+        if (isBackendUuid) {
+          res = await WavePassApi.instance.updateRouter(
+            router.id,
+            name: router.name,
+            endpoint: router.effectiveEndpoint,
+            connectionMode: router.connectionMode,
+            rosVersion: router.rosVersion,
+            localIp: router.localIp,
+            username: router.username,
+            password: router.password,
+            tunnelEndpoint: router.tunnelEndpoint,
+          );
+        } else {
+          res = await WavePassApi.instance.createRouter(
+            venueId: venueId,
+            name: router.name,
+            endpoint: router.effectiveEndpoint,
+            connectionMode: router.connectionMode,
+            rosVersion: router.rosVersion,
+            localIp: router.localIp,
+            username: router.username,
+            password: router.password,
+            tunnelEndpoint: router.tunnelEndpoint,
+          );
+        }
+        if (res['id'] != null && res['id'].toString().isNotEmpty) {
+          saved = router.copyWith(
+            id: res['id'].toString(),
+            venueId: venueId,
+            status: res['status']?.toString() ?? router.status,
+            lastSeen: res['lastSeen']?.toString() ?? DateTime.now().toIso8601String(),
+          );
+        }
+      } catch (e) {
+        debugPrint('[RouterDiscoveryService] Backend router sync note: $e');
+      }
+    }
+
+    final existingIdx = list.indexWhere((r) => r.id == router.id || r.id == saved.id);
+    if (existingIdx >= 0) {
+      list[existingIdx] = saved;
+    } else {
+      list.add(saved);
+    }
+
+    final activeId = setActive || list.length == 1 ? saved.id : activeRouterIdNotifier.value;
+    await _persistLocalRouters(list, activeId: activeId);
+
+    if (syncCloud) {
+      UserAppStateService.instance.saveToCloud();
+    }
+    return saved;
+  }
+
+  /// Switches the active MikroTik router and updates legacy preference keys.
+  static Future<void> setActiveRouter(String routerId) async {
+    final list = await loadRouters();
+    if (!list.any((r) => r.id == routerId)) return;
+    await _persistLocalRouters(list, activeId: routerId);
+    UserAppStateService.instance.saveToCloud();
+  }
+
+  /// Removes a MikroTik router from the account locally and on the backend.
+  static Future<void> removeRouter(String routerId) async {
+    final list = List<RouterProfile>.from(await loadRouters());
+    list.removeWhere((r) => r.id == routerId);
+    final newActive = list.isNotEmpty ? list.first.id : null;
+    await _persistLocalRouters(list, activeId: newActive);
+
+    final isBackendUuid = routerId.contains('-') &&
+        !routerId.startsWith('router_') &&
+        routerId != 'primary-router';
+    if (isBackendUuid) {
+      try {
+        await WavePassApi.instance.deleteRouter(routerId);
+      } catch (e) {
+        debugPrint('[RouterDiscoveryService] Backend router delete note: $e');
+      }
+    }
+    UserAppStateService.instance.saveToCloud();
+  }
+
+  /// Replaces the local multi-router cache (used during cloud UserAppState rehydration).
+  static Future<void> hydrateRoutersFromCloud(
+    List<RouterProfile> routers, {
+    String? activeRouterId,
+  }) async {
+    if (routers.isEmpty) return;
+    await _persistLocalRouters(routers, activeId: activeRouterId);
+  }
+
+  /// Concurrently probes all configured MikroTik routers and returns map of routerId -> status.
+  static Future<Map<String, RouterDualConnectionStatus>> probeAllRouters() async {
+    final routers = await loadRouters();
+    final results = <String, RouterDualConnectionStatus>{};
+    if (routers.isEmpty) return results;
+
+    final entries = await Future.wait(routers.map((r) async {
+      final status = await checkDualConnection(
+        localIp: r.localIp,
+        tunnelEndpoint: r.tunnelEndpoint,
+        username: r.username,
+        password: r.password,
+      );
+      return MapEntry(r, status);
+    }));
+
+    final updated = <RouterProfile>[];
+    for (final entry in entries) {
+      final r = entry.key;
+      final st = entry.value;
+      results[r.id] = st;
+      updated.add(r.copyWith(
+        status: st.isAnyOnline ? 'ONLINE' : 'OFFLINE',
+        rosVersion: st.localRouter?.version ?? st.tunnelRouter?.version ?? r.rosVersion,
+        lastSeen: st.isAnyOnline ? DateTime.now().toIso8601String() : r.lastSeen,
+      ));
+    }
+    await _persistLocalRouters(updated, activeId: activeRouterIdNotifier.value);
+    return results;
+  }
 
   /// Blacklist of common upstream ISP / modem / WAN gateway addresses (e.g. Starlink dish,
   /// fiber ONTs, ADSL/LTE modems) that must NEVER be targeted or saved as the local MikroTik router.
@@ -937,37 +1342,45 @@ class RouterDiscoveryService {
   /// On-login script that:
   /// 1. Evicts active sessions from a DIFFERENT device/MAC when reconnecting with the same voucher,
   ///    while PRESERVING the active session and MAC cookie when the SAME device/MAC returns or reconnects.
-  /// 2. Dynamically activates a per-voucher wall-clock expiration scheduler on RouterOS hardware upon first login.
+  /// 2. Locks single-device vouchers to the redeeming MAC (without bypassed ip-binding, so
+  ///    native RouterOS mac-cookie handles silent auto-rejoin while preserving live active sessions,
+  ///    rate limits, uptime counters, and accurate voucher status).
+  /// 3. Activates a per-voucher wall-clock expiration scheduler on RouterOS hardware upon first login.
+  /// 4. Notifies WavePass Cloud (/api/v1/portal/voucher-login) so voucher status & MAC auto-rejoin
+  ///    stay synced across reboots and multi-MikroTik setups.
   static const String onLoginScript =
-      ':local u "\$user"; :local curMac \$"mac-address"; '
+      ':local u "\$user"; :local curMac \$"mac-address"; :local curIp \$address; '
       ':foreach i in=[/ip hotspot active find user=\$u] do={ '
       ':if ([/ip hotspot active get \$i mac-address] != \$curMac) do={ '
       '/ip hotspot active remove \$i; '
       '}; '
       '}; '
-      ':if ([:len \$curMac] > 0 && [:len [/ip hotspot ip-binding find mac-address=\$curMac]] = 0) do={ '
-      '/ip hotspot ip-binding add mac-address=\$curMac type=bypassed comment=("WP:" . \$u); '
-      '}; '
       ':local ur [/ip hotspot user find name=\$u]; '
       ':if ([:len \$ur] > 0) do={ '
-      ':local lu [/ip hotspot user get \$ur limit-uptime]; '
+      ':local uId [:pick \$ur 0]; '
+      ':local existingMac [/ip hotspot user get \$uId mac-address]; '
+      ':if ([:len \$curMac] > 0 && [:len \$existingMac] = 0) do={ '
+      ':do { /ip hotspot user set \$uId mac-address=\$curMac; } on-error={}; '
+      '}; '
+      ':local lu [/ip hotspot user get \$uId limit-uptime]; '
       ':if ([:len \$lu] = 0 || \$lu = 0s) do={ '
-      ':local pr [/ip hotspot user get \$ur profile]; '
+      ':local pr [/ip hotspot user get \$uId profile]; '
       ':if ([:len \$pr] > 0) do={ :set lu [/ip hotspot user profile get [find name=\$pr] session-timeout]; }; '
       '}; '
       ':if ([:len \$lu] > 0 && \$lu != 0s) do={ '
       ':local sn ("exp_" . \$u); '
       ':if ([:len [/system scheduler find name=\$sn]] = 0) do={ '
-      '/system scheduler add name=\$sn interval=\$lu on-event=("/ip hotspot active remove [find user=\\"" . \$u . "\\"]; /ip hotspot user remove [find name=\\"" . \$u . "\\"]; /ip hotspot cookie remove [find user=\\"" . \$u . "\\"]; /ip hotspot ip-binding remove [find comment~\\"" . \$u . "\\"]; /system scheduler remove [find name=\\"" . \$sn . "\\"]"); '
+      '/system scheduler add name=\$sn interval=\$lu on-event=("/ip hotspot active remove [find user=\\"" . \$u . "\\"]; /ip hotspot cookie remove [find user=\\"" . \$u . "\\"]; /ip hotspot user remove [find name=\\"" . \$u . "\\"]; /ip hotspot ip-binding remove [find comment=\\"WP:" . \$u . "\\"]; /system scheduler remove [find name=\\"" . \$sn . "\\"]"); '
       '}; '
       '}; '
-      '};';
+      '}; '
+      ':do { /tool fetch url=("https://api.nexawavepass.com/api/v1/portal/voucher-login?code=" . \$u . "&mac=" . \$curMac . "&ip=" . \$curIp) mode=https keep-result=no check-certificate=no; } on-error={};';
 
   /// Periodic 1-minute safety cleanup script that evicts expired uptime sessions,
   /// removes orphan cookies in /ip/hotspot/cookie, and cleans expired vouchers.
   static const String cleanupScriptSource =
       ':foreach a in=[/ip hotspot active find] do={ :local stl [/ip hotspot active get \$a session-time-left]; :if ([:len \$stl] > 0 && \$stl = 0s) do={ /ip hotspot active remove \$a; } }; '
-      ':foreach u in=[/ip hotspot user find] do={ :local lup [/ip hotspot user get \$u limit-uptime]; :local upt [/ip hotspot user get \$u uptime]; :if ([:len \$lup] > 0 && \$lup != 0s && \$upt >= \$lup) do={ :local un [/ip hotspot user get \$u name]; /ip hotspot active remove [find user=\$un]; /ip hotspot user remove \$u; /ip hotspot cookie remove [find user=\$un]; /ip hotspot ip-binding remove [find comment~("WP:" . \$un)]; /system scheduler remove [find name=("exp_" . \$un)]; } }; '
+      ':foreach u in=[/ip hotspot user find] do={ :local lup [/ip hotspot user get \$u limit-uptime]; :local upt [/ip hotspot user get \$u uptime]; :if ([:len \$lup] > 0 && \$lup != 0s && \$upt >= \$lup) do={ :local un [/ip hotspot user get \$u name]; /ip hotspot active remove [find user=\$un]; /ip hotspot cookie remove [find user=\$un]; /ip hotspot user remove \$u; /ip hotspot ip-binding remove [find comment=("WP:" . \$un)]; /system scheduler remove [find name=("exp_" . \$un)]; } }; '
       ':foreach c in=[/ip hotspot cookie find] do={ :local cu [/ip hotspot cookie get \$c user]; :if ([:len [/ip hotspot user find name=\$cu]] = 0) do={ /ip hotspot cookie remove \$c; } }; '
       ':foreach b in=[/ip hotspot ip-binding find type=bypassed] do={ :local bc [/ip hotspot ip-binding get \$b comment]; :if ([:len \$bc] > 3 && [:pick \$bc 0 3] = "WP:") do={ :local bu [:pick \$bc 3 [:len \$bc]]; :if ([:len [/ip hotspot user find name=\$bu]] = 0) do={ /ip hotspot ip-binding remove \$b; } } }; '
       '/ip hotspot user remove [find comment~"expired"]';
@@ -988,15 +1401,16 @@ class RouterDiscoveryService {
     return ':do { /tool fetch url="$cleanBase/api/v1/portal/router-sync?$query" mode=https dst-path=wp_sync.rsc check-certificate=no; :delay 1s; /import file-name=wp_sync.rsc; /file remove wp_sync.rsc; } on-error={ :log warning "WavePass cloud sync failed" }';
   }
 
-  /// Standard duration-based rate-limit profiles configured on RouterOS with hard timeouts and session auto-kick.
+  /// Standard duration-based rate-limit profiles configured on RouterOS with hard timeouts,
+  /// idle-timeout=none (no premature disconnect while phone sleeps), and mac-cookie auto-rejoin.
   static List<Map<String, String>> get standardDurationProfiles => [
     {
       'name': 'profile_30m',
       'rate-limit': '10M/5M',
       'shared-users': '2',
       'session-timeout': '30m',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1008,8 +1422,8 @@ class RouterDiscoveryService {
       'rate-limit': '10M/5M',
       'shared-users': '2',
       'session-timeout': '1h',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1021,8 +1435,8 @@ class RouterDiscoveryService {
       'rate-limit': '10M/5M',
       'shared-users': '2',
       'session-timeout': '2h',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1034,8 +1448,8 @@ class RouterDiscoveryService {
       'rate-limit': '15M/5M',
       'shared-users': '2',
       'session-timeout': '3h',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1047,8 +1461,8 @@ class RouterDiscoveryService {
       'rate-limit': '15M/5M',
       'shared-users': '2',
       'session-timeout': '6h',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1060,8 +1474,8 @@ class RouterDiscoveryService {
       'rate-limit': '15M/5M',
       'shared-users': '2',
       'session-timeout': '12h',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1073,8 +1487,8 @@ class RouterDiscoveryService {
       'rate-limit': '20M/10M',
       'shared-users': '2',
       'session-timeout': '1d',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1086,8 +1500,8 @@ class RouterDiscoveryService {
       'rate-limit': '20M/10M',
       'shared-users': '2',
       'session-timeout': '7d',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1099,8 +1513,8 @@ class RouterDiscoveryService {
       'rate-limit': '25M/10M',
       'shared-users': '2',
       'session-timeout': '30d',
-      'keepalive-timeout': '2m',
-      'idle-timeout': '5m',
+      'keepalive-timeout': '10m',
+      'idle-timeout': 'none',
       'status-autorefresh': '1m',
       'add-mac-cookie': 'yes',
       'mac-cookie-timeout': '3d',
@@ -1431,6 +1845,72 @@ class RouterDiscoveryService {
     };
   }
 
+  /// Provisions a voucher concurrently across multiple MikroTik routers linked to the account.
+  /// Defaults to ALL saved routers if [targetRouters] is omitted.
+  static Future<Map<String, dynamic>> provisionVoucherToRouters({
+    required String code,
+    String? pass,
+    String profile = "default",
+    int? sessionTimeoutSeconds,
+    int? limitBytesTotal,
+    int? sharedUsers,
+    String? macAddress,
+    List<RouterProfile>? targetRouters,
+  }) async {
+    final routers = (targetRouters != null && targetRouters.isNotEmpty)
+        ? targetRouters
+        : await loadRouters();
+
+    if (routers.isEmpty) {
+      final single = await provisionVoucherDualRoute(
+        code: code,
+        pass: pass,
+        profile: profile,
+        sessionTimeoutSeconds: sessionTimeoutSeconds,
+        limitBytesTotal: limitBytesTotal,
+        sharedUsers: sharedUsers,
+        macAddress: macAddress,
+      );
+      return {
+        ...single,
+        'succeededCount': single['success'] == true ? 1 : 0,
+        'totalCount': 1,
+      };
+    }
+
+    final results = await Future.wait(routers.map((router) async {
+      final res = await provisionVoucherDualRoute(
+        code: code,
+        pass: pass,
+        profile: profile,
+        sessionTimeoutSeconds: sessionTimeoutSeconds,
+        limitBytesTotal: limitBytesTotal,
+        sharedUsers: sharedUsers,
+        macAddress: macAddress,
+        localIp: router.localIp,
+        tunnelEndpoint: router.tunnelEndpoint,
+        username: router.username,
+        password: router.password,
+      );
+      return {
+        'routerId': router.id,
+        'routerName': router.name,
+        ...res,
+      };
+    }));
+
+    final succeeded = results.where((r) => r['success'] == true).toList();
+    final firstOk = succeeded.isNotEmpty ? succeeded.first : null;
+    return {
+      'success': succeeded.isNotEmpty,
+      'mode': firstOk?['mode'] ?? 'failed',
+      'endpoint': firstOk?['endpoint'] ?? routers.first.localIp,
+      'succeededCount': succeeded.length,
+      'totalCount': routers.length,
+      'results': results,
+    };
+  }
+
   /// Reboot router via RouterOS REST API over local subnet or tunnel endpoint
   static Future<bool> rebootRouter({
     String? endpoint,
@@ -1632,7 +2112,8 @@ class RouterDiscoveryService {
             'name': 'wavepass-profile',
             'dns-name': 'wavepass.local',
             'hotspot-address': hostOnly,
-            'login-by': 'http-pap,http-chap,mac-cookie,trial',
+            'login-by': 'mac-cookie,cookie,http-chap,http-pap,trial',
+            'http-cookie-lifetime': '3d',
             'trial-user-profile': 'wp-payment-trial',
             'trial-uptime': '2m/24h',
             'html-directory': 'hotspot',
@@ -1728,7 +2209,7 @@ class RouterDiscoveryService {
             if (tRes.statusCode >= 200 && tRes.statusCode < 300) tierSuccess++;
           } catch (_) {}
         }
-        // Enforce shared-users=2, keepalives, on-login, add-mac-cookie, and idle timeout on 'default' profile
+        // Enforce shared-users=2, keepalives, on-login, add-mac-cookie, and idle-timeout=none on 'default' profile
         try {
           await client.put(
             userProfUri,
@@ -1736,8 +2217,8 @@ class RouterDiscoveryService {
             body: jsonEncode({
               'name': 'default',
               'shared-users': '2',
-              'keepalive-timeout': '2m',
-              'idle-timeout': '5m',
+              'keepalive-timeout': '10m',
+              'idle-timeout': 'none',
               'status-autorefresh': '1m',
               'add-mac-cookie': 'yes',
               'mac-cookie-timeout': '3d',
@@ -2050,6 +2531,8 @@ class RouterDiscoveryService {
                   headers: headers,
                   body: jsonEncode({
                     'shared-users': '2',
+                    'keepalive-timeout': '10m',
+                    'idle-timeout': 'none',
                     'add-mac-cookie': 'yes',
                     'mac-cookie-timeout': '3d',
                     'on-login': onLoginScript,
@@ -2100,7 +2583,8 @@ class RouterDiscoveryService {
                   Uri.parse("$target/rest/ip/hotspot/profile/$id"),
                   headers: headers,
                   body: jsonEncode({
-                    'login-by': 'http-pap,http-chap,mac-cookie,trial',
+                    'login-by': 'mac-cookie,cookie,http-chap,http-pap,trial',
+                    'http-cookie-lifetime': '3d',
                     'trial-user-profile': 'wp-payment-trial',
                     'trial-uptime': '2m/24h',
                   }),
@@ -2582,7 +3066,8 @@ class RouterDiscoveryService {
           'Content-Type': 'application/json',
         },
         body: jsonEncode({
-          'login-by': 'http-pap,http-chap,mac-cookie,trial',
+          'login-by': 'mac-cookie,cookie,http-chap,http-pap,trial',
+          'http-cookie-lifetime': '3d',
           'trial-user-profile': 'wp-payment-trial',
           'trial-uptime': '2m/24h',
         }),
@@ -2618,7 +3103,14 @@ class RouterDiscoveryService {
     try {
       final api = MikrotikApiClient(host: ftpHost);
       if (await api.connectAndLogin(username, password)) {
-        await api.executeSentence(['/ip/service/set', '=.id=ftp', '=disabled=no']);
+        try {
+          final svcs = await api.executeSentence(['/ip/service/print', '?name=ftp']);
+          for (final s in svcs) {
+            if (s['.id'] != null) {
+              await api.executeSentence(['/ip/service/set', '=.id=${s['.id']}', '=disabled=no']);
+            }
+          }
+        } catch (_) {}
         try {
           await api.executeSentence([
             '/ip/hotspot/user/profile/add',
@@ -2636,26 +3128,44 @@ class RouterDiscoveryService {
             '=comment=WavePass 2-Minute Payment Trial',
           ]);
         } catch (_) {}
-        await api.executeSentence([
-          '/ip/hotspot/profile/set',
-          '=[find]',
-          '=login-by=http-pap,http-chap,mac-cookie,trial',
-          '=trial-user-profile=wp-payment-trial',
-          '=trial-uptime=2m/24h',
-        ]);
         try {
-          await api.executeSentence([
-            '/ip/hotspot/set',
-            '=[find]',
-            '=addresses-per-mac=1',
-          ]);
+          final profiles = await api.executeSentence(['/ip/hotspot/profile/print']);
+          for (final p in profiles) {
+            if (p['.id'] != null) {
+              await api.executeSentence([
+                '/ip/hotspot/profile/set',
+                '=.id=${p['.id']}',
+                '=login-by=mac-cookie,cookie,http-chap,http-pap,trial',
+                '=http-cookie-lifetime=3d',
+                '=trial-user-profile=wp-payment-trial',
+                '=trial-uptime=2m/24h',
+              ]);
+            }
+          }
         } catch (_) {}
         try {
-          await api.executeSentence([
-            '/ip/dhcp-server/set',
-            '=[find]',
-            '=lease-time=1d',
-          ]);
+          final servers = await api.executeSentence(['/ip/hotspot/print']);
+          for (final hs in servers) {
+            if (hs['.id'] != null) {
+              await api.executeSentence([
+                '/ip/hotspot/set',
+                '=.id=${hs['.id']}',
+                '=addresses-per-mac=1',
+              ]);
+            }
+          }
+        } catch (_) {}
+        try {
+          final dhcps = await api.executeSentence(['/ip/dhcp-server/print']);
+          for (final ds in dhcps) {
+            if (ds['.id'] != null) {
+              await api.executeSentence([
+                '/ip/dhcp-server/set',
+                '=.id=${ds['.id']}',
+                '=lease-time=1d',
+              ]);
+            }
+          }
         } catch (_) {}
         await api.close();
       }

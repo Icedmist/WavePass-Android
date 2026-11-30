@@ -62,13 +62,16 @@ class _RouterSetupScreenState extends State<RouterSetupScreen> {
   bool _isConfiguring = false;
   String? _successMessage;
 
-  // Custom gateway credentials / IP
+  // Custom gateway credentials / IP & Multi-MikroTik Fleet
   bool _showCustomSettings = false;
   final _ipCtrl = TextEditingController(text: "192.168.88.1");
   final _tunnelCtrl = TextEditingController();
   final _userCtrl = TextEditingController(text: "admin");
   final _passCtrl = TextEditingController();
   bool _obscureRouterPass = true;
+  List<RouterProfile> _savedRouters = [];
+  String? _activeRouterId;
+  bool _loadingRouters = false;
 
   // Export script state
   bool _exportingScript = false;
@@ -105,6 +108,214 @@ class _RouterSetupScreenState extends State<RouterSetupScreen> {
     VenueStateService.instance.plansNotifier.addListener(_onVenueOrPlansChanged);
     _checkActivationGate();
     _loadSavedCredentials();
+    _loadConnectedRouters();
+  }
+
+  Future<void> _loadConnectedRouters() async {
+    if (mounted) setState(() => _loadingRouters = true);
+    try {
+      final list = await RouterDiscoveryService.loadRouters(syncBackend: true);
+      final activeId = RouterDiscoveryService.activeRouterIdNotifier.value ??
+          (list.isNotEmpty ? list.first.id : null);
+      if (mounted) {
+        setState(() {
+          _savedRouters = list;
+          _activeRouterId = activeId;
+        });
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loadingRouters = false);
+    }
+  }
+
+  Future<void> _selectRouterProfile(RouterProfile router) async {
+    await RouterDiscoveryService.setActiveRouter(router.id);
+    if (!mounted) return;
+    setState(() {
+      _activeRouterId = router.id;
+      _ipCtrl.text = router.localIp;
+      _tunnelCtrl.text = router.tunnelEndpoint ?? '';
+      _userCtrl.text = router.username;
+      _passCtrl.text = router.password;
+      _foundRouter = null;
+      _successMessage = null;
+      _showCustomSettings = true;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Active MikroTik switched to "${router.name}" (${router.localIp})'),
+        backgroundColor: AppColors.primary,
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _deleteRouterProfile(RouterProfile router) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove MikroTik Router?'),
+        content: Text('Disconnect "${router.name}" (${router.localIp}) from this account?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.accentRed),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await RouterDiscoveryService.removeRouter(router.id);
+    await _loadConnectedRouters();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Removed "${router.name}" from account.')),
+      );
+    }
+  }
+
+  Future<void> _showAddOrEditRouterDialog({RouterProfile? existing}) async {
+    final nameCtrl = TextEditingController(
+      text: existing?.name ?? 'MikroTik #${_savedRouters.length + 1}',
+    );
+    final ipCtrl = TextEditingController(
+      text: existing?.localIp ?? '192.168.88.${_savedRouters.isEmpty ? 1 : _savedRouters.length + 1}',
+    );
+    final userCtrl = TextEditingController(text: existing?.username ?? 'admin');
+    final passCtrl = TextEditingController(text: existing?.password ?? '');
+    final tunnelCtrl = TextEditingController(text: existing?.tunnelEndpoint ?? '');
+    bool obscure = true;
+    String? errMsg;
+
+    final saved = await showDialog<RouterProfile>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Text(
+            existing == null ? 'Connect Another MikroTik' : 'Edit MikroTik Router',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: AppColors.primary),
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Link multiple MikroTik routers to the same WavePass account. Vouchers sold or generated will sync across all connected routers.',
+                  style: TextStyle(fontSize: 11, color: AppColors.textLight, height: 1.4),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Router Name / Location',
+                    hintText: 'e.g. Upstairs Lounge / Branch 2',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: ipCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Local IP Address',
+                    hintText: '192.168.88.1 or 192.168.88.2',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: userCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Username',
+                          hintText: 'admin',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: passCtrl,
+                        obscureText: obscure,
+                        decoration: InputDecoration(
+                          labelText: 'Password',
+                          isDense: true,
+                          border: const OutlineInputBorder(),
+                          suffixIcon: IconButton(
+                            icon: Icon(obscure ? Icons.visibility_off : Icons.visibility, size: 16),
+                            onPressed: () => setDlg(() => obscure = !obscure),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: tunnelCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Cloud Tunnel URL (Optional)',
+                    hintText: 'https://tunnel.nexawavepass.com/...',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                if (errMsg != null) ...[
+                  const SizedBox(height: 8),
+                  Text(errMsg!, style: const TextStyle(fontSize: 11, color: AppColors.accentRed, fontWeight: FontWeight.w700)),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.primary),
+              onPressed: () {
+                final cleanIp = ipCtrl.text.trim();
+                final cleanName = nameCtrl.text.trim();
+                if (cleanName.isEmpty || cleanIp.isEmpty) {
+                  setDlg(() => errMsg = 'Router name and IP address are required.');
+                  return;
+                }
+                if (RouterDiscoveryService.isForbiddenIspGateway(cleanIp)) {
+                  setDlg(() => errMsg = '$cleanIp is a blocked ISP modem/dish gateway, not a MikroTik.');
+                  return;
+                }
+                Navigator.of(ctx).pop(RouterProfile(
+                  id: existing?.id ?? 'router_${DateTime.now().millisecondsSinceEpoch}',
+                  name: cleanName,
+                  localIp: cleanIp,
+                  tunnelEndpoint: tunnelCtrl.text.trim().isNotEmpty ? tunnelCtrl.text.trim() : null,
+                  username: userCtrl.text.trim().isNotEmpty ? userCtrl.text.trim() : 'admin',
+                  password: passCtrl.text.trim(),
+                  venueId: VenueStateService.instance.currentVenueId,
+                  status: existing?.status ?? 'ONLINE',
+                  rosVersion: existing?.rosVersion,
+                ));
+              },
+              child: Text(existing == null ? 'Add Router' : 'Save Changes'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved != null) {
+      final persisted = await RouterDiscoveryService.saveRouter(saved, setActive: true);
+      await _loadConnectedRouters();
+      await _selectRouterProfile(persisted);
+    }
   }
 
   void _onVenueOrPlansChanged() {
@@ -376,18 +587,35 @@ class _RouterSetupScreenState extends State<RouterSetupScreen> {
         tunnelEndpoint: tunnel,
       );
 
-      // 2. Register router with WavePass Cloud API (if network/WAN is available)
-      final endpoint = tunnel ?? (_foundRouter!.ip.startsWith('http') ? _foundRouter!.ip : 'http://${_foundRouter!.ip}');
-      final mode = tunnel != null ? 'tunnel' : 'local';
+      // 2. Register/update router in the account's multi-MikroTik fleet & WavePass Cloud API
+      final routerName = _foundRouter!.identity.isNotEmpty ? _foundRouter!.identity : 'MikroTik HotSpot';
+      final cleanLocalIp = _foundRouter!.ip
+          .replaceAll('http://', '')
+          .replaceAll('https://', '')
+          .replaceAll('api://', '')
+          .split('/')
+          .first;
       bool cloudSynced = false;
       try {
-        await WavePassApi.instance.createRouter(
-          venueId: venueId,
-          name: _foundRouter!.identity.isNotEmpty ? _foundRouter!.identity : 'MikroTik HotSpot',
-          endpoint: endpoint,
-          connectionMode: mode,
-          rosVersion: _foundRouter!.version,
+        final existingActive = _savedRouters.where((r) => r.id == _activeRouterId).firstOrNull;
+        final matchesExisting = existingActive != null &&
+            (existingActive.localIp == cleanLocalIp || existingActive.localIp == _ipCtrl.text.trim());
+        await RouterDiscoveryService.saveRouter(
+          RouterProfile(
+            id: matchesExisting ? existingActive.id : 'router_${DateTime.now().millisecondsSinceEpoch}',
+            name: matchesExisting ? existingActive.name : routerName,
+            localIp: cleanLocalIp.isNotEmpty ? cleanLocalIp : '192.168.88.1',
+            tunnelEndpoint: tunnel,
+            username: user,
+            password: pass,
+            venueId: venueId,
+            rosVersion: _foundRouter!.version,
+            status: 'ONLINE',
+            lastSeen: DateTime.now().toIso8601String(),
+          ),
+          setActive: true,
         );
+        await _loadConnectedRouters();
         cloudSynced = true;
       } catch (e) {
         debugPrint('WavePass Cloud sync deferred (LAN mode active): $e');
@@ -623,7 +851,15 @@ class _RouterSetupScreenState extends State<RouterSetupScreen> {
       final cloudSyncSource = RouterDiscoveryService.buildCloudSyncScript(
         venueSlug: venueSlug,
         venueId: venueId,
-      ).replaceAll('"', '\\"');
+      ).replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\$', '\\\$');
+      final escapedOnLogin = RouterDiscoveryService.onLoginScript
+          .replaceAll('\\', '\\\\')
+          .replaceAll('"', '\\"')
+          .replaceAll('\$', '\\\$');
+      final escapedCleanup = RouterDiscoveryService.cleanupScriptSource
+          .replaceAll('\\', '\\\\')
+          .replaceAll('"', '\\"')
+          .replaceAll('\$', '\\\$');
 
       final script = """
 # ========================================================
@@ -652,8 +888,8 @@ add name="wp-payment-trial" rate-limit="2M/2M" shared-users=2 transparent-proxy=
 add dns-name="wavepass.local" \\
     hotspot-address=192.168.88.1 \\
     html-directory=hotspot \\
-    login-by=mac,mac-cookie,http-chap,http-pap,trial \\
-    mac-cookie-timeout=3d \\
+    login-by=mac-cookie,cookie,http-chap,http-pap,trial \\
+    http-cookie-lifetime=3d \\
     trial-user-profile="wp-payment-trial" \\
     trial-uptime=2m/24h \\
     name="wavepass-profile"
@@ -708,26 +944,26 @@ add comment="Paystack JS (HTTPS)" dst-host="js.paystack.co" action=accept
 add comment="Supabase Auth (HTTPS)" dst-host="*.supabase.co" action=accept
 
 # --------------------------------------------------------
-# 4. Standard Rate-Limit User Profiles & Hard Timeouts
+# 4. Standard Rate-Limit User Profiles & Hard Timeouts (Auto-Rejoin Enabled)
 # --------------------------------------------------------
 /ip hotspot user profile
-set [find default=yes] shared-users=2 keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d
-add name="profile_30m" rate-limit="10M/5M" shared-users=2 session-timeout=30m keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 30m"
-add name="profile_1h" rate-limit="10M/5M" shared-users=2 session-timeout=1h keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 1h"
-add name="profile_2h" rate-limit="10M/5M" shared-users=2 session-timeout=2h keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 2h"
-add name="profile_3h" rate-limit="15M/5M" shared-users=2 session-timeout=3h keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 3h"
-add name="profile_6h" rate-limit="15M/5M" shared-users=2 session-timeout=6h keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 6h"
-add name="profile_12h" rate-limit="15M/5M" shared-users=2 session-timeout=12h keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 12h"
-add name="profile_1d" rate-limit="20M/10M" shared-users=2 session-timeout=1d keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 24h"
-add name="profile_7d" rate-limit="20M/10M" shared-users=2 session-timeout=7d keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 7d"
-add name="profile_30d" rate-limit="25M/10M" shared-users=2 session-timeout=30d keepalive-timeout=2m idle-timeout=5m status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 30d"
+set [find default=yes] shared-users=2 keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d
+add name="profile_30m" rate-limit="10M/5M" shared-users=2 session-timeout=30m keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 30m"
+add name="profile_1h" rate-limit="10M/5M" shared-users=2 session-timeout=1h keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 1h"
+add name="profile_2h" rate-limit="10M/5M" shared-users=2 session-timeout=2h keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 2h"
+add name="profile_3h" rate-limit="15M/5M" shared-users=2 session-timeout=3h keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 3h"
+add name="profile_6h" rate-limit="15M/5M" shared-users=2 session-timeout=6h keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 6h"
+add name="profile_12h" rate-limit="15M/5M" shared-users=2 session-timeout=12h keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 12h"
+add name="profile_1d" rate-limit="20M/10M" shared-users=2 session-timeout=1d keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 24h"
+add name="profile_7d" rate-limit="20M/10M" shared-users=2 session-timeout=7d keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 7d"
+add name="profile_30d" rate-limit="25M/10M" shared-users=2 session-timeout=30d keepalive-timeout=10m idle-timeout=none status-autorefresh=1m add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 30d"
 
 # --------------------------------------------------------
-# 5. Enforce No Hotspot Sharing & 2-Minute Payment Trial
+# 5. Enforce No Hotspot Sharing, Auto-Rejoin & 2-Minute Payment Trial
 # --------------------------------------------------------
-/ip hotspot user profile set [find] shared-users=2 add-mac-cookie=yes mac-cookie-timeout=3d on-login=":local u \\"\\\$user\\"; :local curMac \\\$"mac-address\\"; :foreach i in=[/ip hotspot active find user=\\\$u] do={ :if ([/ip hotspot active get \\\$i mac-address] != \\\$curMac) do={ /ip hotspot active remove \\\$i; }; }; :if ([:len \\\$curMac] > 0 && [:len [/ip hotspot ip-binding find mac-address=\\\$curMac]] = 0) do={ /ip hotspot ip-binding add mac-address=\\\$curMac type=bypassed comment=(\\"WP:\\" . \\\$u); }; :local huser [/ip hotspot user find name=\\\$u]; :if ([:len \\\$huser] > 0) do={ :local lu [/ip hotspot user get \\\$huser limit-uptime]; :if ([:len \\\$lu] = 0 || \\\$lu = 0s) do={ :local pr [/ip hotspot user get \\\$huser profile]; :if ([:len \\\$pr] > 0) do={ :set lu [/ip hotspot user profile get [find name=\\\$pr] session-timeout]; }; }; :if ([:len \\\$lu] > 0 && \\\$lu != \\"0s\\") do={ :local sname (\\"exp_\\" . \\\$u); :if ([:len [/system scheduler find name=\\\$sname]] = 0) do={ /system scheduler add name=\\\$sname interval=\\\$lu on-event=(\\"/ip hotspot active remove [find user=\\\\\\"\\" . \\\$u . \\"\\\\\\"]; /ip hotspot user remove [find name=\\\\\\"\\" . \\\$u . \\"\\\\\\"]; /ip hotspot cookie remove [find user=\\\\\\"\\" . \\\$u . \\"\\\\\\"]; /ip hotspot ip-binding remove [find comment~\\\\\\"WP:\\" . \\\$u . \\\\\\"]; /system scheduler remove [find name=\\\\\\"\\" . \\\$sname . \\"\\\\\\"];\\") comment=\\"Auto-expire voucher\\"; }; }; };"
+/ip hotspot user profile set [find name!="wp-payment-trial"] shared-users=2 keepalive-timeout=10m idle-timeout=none add-mac-cookie=yes mac-cookie-timeout=3d on-login="$escapedOnLogin"
 /ip hotspot set [find] addresses-per-mac=1
-/ip hotspot profile set [find] login-by=mac,mac-cookie,http-chap,http-pap,trial trial-user-profile="wp-payment-trial" trial-uptime=2m/24h
+/ip hotspot profile set [find] login-by=mac-cookie,cookie,http-chap,http-pap,trial http-cookie-lifetime=3d trial-user-profile="wp-payment-trial" trial-uptime=2m/24h
 /ip dhcp-server set [find] lease-time=1d
 /interface wireless set [find] default-forwarding=no
 
@@ -754,7 +990,7 @@ remove [find comment~"WavePass Anti-Tethering"]
 # --------------------------------------------------------
 /system script
 remove [find name="wavepass-cleanup"]
-add name="wavepass-cleanup" source=":foreach a in=[/ip hotspot active find] do={ :local stl [/ip hotspot active get \\\$a session-time-left]; :if ([:len \\\$stl] > 0 && \\\$stl = 0s) do={ /ip hotspot active remove \\\$a; } }; :foreach u in=[/ip hotspot user find] do={ :local lup [/ip hotspot user get \\\$u limit-uptime]; :local upt [/ip hotspot user get \\\$u uptime]; :if ([:len \\\$lup] > 0 && \\\$lup != 0s && \\\$upt >= \\\$lup) do={ :local un [/ip hotspot user get \\\$u name]; /ip hotspot active remove [find user=\\\$un]; /ip hotspot user remove \\\$u; /ip hotspot cookie remove [find user=\\\$un]; /ip hotspot ip-binding remove [find comment~(\\"WP:\\" . \\\$un)]; /system scheduler remove [find name=(\\"exp_\\" . \\\$un)]; } }; :foreach c in=[/ip hotspot cookie find] do={ :local cu [/ip hotspot cookie get \\\$c user]; :if ([:len [/ip hotspot user find name=\\\$cu]] = 0) do={ /ip hotspot cookie remove \\\$c; } }; :foreach b in=[/ip hotspot ip-binding find type=bypassed] do={ :local bc [/ip hotspot ip-binding get \\\$b comment]; :if ([:len \\\$bc] > 3 && [:pick \\\$bc 0 3] = \\"WP:\\") do={ :local bu [:pick \\\$bc 3 [:len \\\$bc]]; :if ([:len [/ip hotspot user find name=\\\$bu]] = 0) do={ /ip hotspot ip-binding remove \\\$b; } } }; /ip hotspot user remove [find comment~\\"expired\\"]" comment="WavePass user limit enforcer"
+add name="wavepass-cleanup" source="$escapedCleanup" comment="WavePass user limit enforcer"
 
 /system scheduler
 remove [find name="wavepass-cleanup"]
@@ -2041,6 +2277,45 @@ $_rfc1321Md5Js
       }
     }
 
+    function notifyCloudVoucherLogin(code, onDone) {
+      var doneCalled = false;
+      function finish() {
+        if (doneCalled) return;
+        doneCalled = true;
+        if (typeof onDone === 'function') onDone();
+      }
+      if (!code) { finish(); return; }
+      try {
+        var rawMac = "\$(mac)";
+        var devMac = (rawMac && rawMac.indexOf("\$(") === -1 && rawMac.length >= 11) ? rawMac.trim().toUpperCase() : undefined;
+        var rawIp = "\$(ip)";
+        var devIp = (rawIp && rawIp.indexOf("\$(") === -1) ? rawIp.trim() : undefined;
+        var payload = JSON.stringify({
+          code: code,
+          mac: devMac,
+          ip: devIp,
+          venueId: '$safeVenueId' || undefined,
+          venueSlug: '$safeSlug' || undefined
+        });
+        var url = 'https://api.nexawavepass.com/api/v1/portal/voucher-login';
+        var safetyTimer = setTimeout(finish, 450);
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true
+        }).then(function() {
+          clearTimeout(safetyTimer);
+          finish();
+        }).catch(function() {
+          clearTimeout(safetyTimer);
+          finish();
+        });
+      } catch(e) {
+        finish();
+      }
+    }
+
     function submitVoucher() {
       var v = document.getElementById('voucher_input').value.trim().toUpperCase();
       if (!v) return;
@@ -2049,57 +2324,9 @@ $_rfc1321Md5Js
         sessionStorage.setItem('wp-active-voucher', v);
       } catch(e){}
 
-      var rawMac = "\$(mac)";
-      var devMac = (rawMac && rawMac.indexOf("\$(") === -1 && rawMac.length >= 11) ? rawMac.trim().toUpperCase() : null;
-      var rawIp = "\$(ip)";
-      var devIp = (rawIp && rawIp.indexOf("\$(") === -1) ? rawIp.trim() : null;
-      var targetVenue = '$safeVenueId';
-
-      if (v) {
-        try {
-          var nowIso = new Date().toISOString();
-          var patchBody = {
-            status: 'ACTIVE',
-            redeemedAt: nowIso
-          };
-          if (devMac) patchBody.redeemedMac = devMac;
-          if (devIp) patchBody.redeemedIp = devIp;
-
-          fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?displayCodeEnc=eq.' + encodeURIComponent(v), {
-            method: 'PATCH',
-            headers: {
-              'apikey': 'sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-              'Authorization': 'Bearer sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(patchBody)
-          }).catch(function(){});
-
-          if (targetVenue && targetVenue.indexOf('-') !== -1 && targetVenue.length > 20) {
-            var notifId = 'vch_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
-            fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Notification', {
-              method: 'POST',
-              headers: {
-                'apikey': 'sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-                'Authorization': 'Bearer sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                id: notifId,
-                venueId: targetVenue,
-                type: 'VOUCHER',
-                title: 'Pass Active: ' + v,
-                body: 'Voucher ' + v + ' is in use on ' + (devMac || 'device') + (devIp ? ' (' + devIp + ')' : '') + '.',
-                reference: 'VOUCHER_IN_USE:' + v + ':' + (devMac || 'unknown'),
-                read: false,
-                createdAt: nowIso
-              })
-            }).catch(function(){});
-          }
-        } catch(e){}
-      }
-
-      executeLogin(v, v);
+      notifyCloudVoucherLogin(v, function() {
+        executeLogin(v, v);
+      });
     }
 
     function submitCredentials() {
@@ -2111,7 +2338,9 @@ $_rfc1321Md5Js
         sessionStorage.setItem('wp-active-user', u);
         sessionStorage.setItem('wp-active-pass', p);
       } catch(e){}
-      executeLogin(u, p);
+      notifyCloudVoucherLogin(u, function() {
+        executeLogin(u, p);
+      });
     }
 
     // Auto-login or prefill when opened with ?code= or ?username=
@@ -2268,100 +2497,52 @@ $_rfc1321Md5Js
               return;
             }
 
-            // 2. Ephemeral or wiped storage with known MAC: query direct Supabase REST first via walled garden!
+            // 2. Ephemeral or wiped storage with known MAC: query WavePass Backend first
+            // (resolves both UUID and slug, supports dual-credential passwords, and never fails on RLS).
             var autoVenueId = '$effectiveVenueTarget';
             var autoVenueValid = autoVenueId && autoVenueId !== 'null' && autoVenueId !== 'undefined';
-            if (autoVenueValid) {
-              function fetchBackendFallback() {
-                var autoUrl = 'https://api.nexawavepass.com/api/v1/portal/retrieve-voucher?venueId=' + encodeURIComponent(autoVenueId);
-                if (devMac) autoUrl += '&mac=' + encodeURIComponent(devMac);
-                if (savedV) autoUrl += '&q=' + encodeURIComponent(savedV);
+            if (autoVenueValid && devMac) {
+              var autoUrl = 'https://api.nexawavepass.com/api/v1/portal/retrieve-voucher?venueId=' + encodeURIComponent(autoVenueId) + '&mac=' + encodeURIComponent(devMac);
+              var executed = false;
 
-                var executed = false;
-                function doFetch(attempt) {
-                  var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-                  var timer = controller ? setTimeout(function() { controller.abort(); }, 4500) : null;
-                  var fetchOpts = controller ? { signal: controller.signal } : {};
+              function doFetch(attempt) {
+                var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                var timer = controller ? setTimeout(function() { controller.abort(); }, 4500) : null;
+                var fetchOpts = controller ? { signal: controller.signal } : {};
 
-                  fetch(autoUrl, fetchOpts)
-                    .then(function(res) { return res.json(); })
-                    .then(function(data) {
-                      if (timer) clearTimeout(timer);
-                      if (data && data.found && data.voucherCode) {
-                        executed = true;
-                        try {
-                          localStorage.setItem('wp-active-voucher', data.voucherCode);
-                          sessionStorage.setItem('wp-active-voucher', data.voucherCode);
-                        } catch(e){}
-                        executeLogin(data.voucherCode, data.voucherCode);
-                      } else if (data && !data.found) {
-                        if (!executed) {
-                          if (savedV) {
-                            executed = true;
-                            executeLogin(savedV, savedV);
-                          } else if (savedU && savedP) {
-                            executed = true;
-                            executeLogin(savedU, savedP);
-                          }
+                fetch(autoUrl, fetchOpts)
+                  .then(function(res) { return res.json(); })
+                  .then(function(data) {
+                    if (timer) clearTimeout(timer);
+                    if (data && data.found && data.voucherCode) {
+                      executed = true;
+                      var vCode = data.voucherCode;
+                      var vPass = data.password || vCode;
+                      try {
+                        localStorage.setItem('wp-active-voucher', vCode);
+                        sessionStorage.setItem('wp-active-voucher', vCode);
+                        if (vPass !== vCode) {
+                          localStorage.setItem('wp-active-user', vCode);
+                          localStorage.setItem('wp-active-pass', vPass);
                         }
-                      }
-                    })
-                    .catch(function(err) {
-                      if (timer) clearTimeout(timer);
-                      if (attempt < 2) {
-                        setTimeout(function() { doFetch(attempt + 1); }, 600);
-                        return;
-                      }
-                      if (!executed) {
-                        if (savedV) {
-                          executed = true;
-                          executeLogin(savedV, savedV);
-                        } else if (savedU && savedP) {
-                          executed = true;
-                          executeLogin(savedU, savedP);
-                        } else {
-                          var sBox = document.getElementById('savedVoucherBox');
-                          if (sBox && savedV) sBox.style.display = 'block';
-                        }
-                      }
-                    });
-                }
-                doFetch(1);
+                      } catch(e){}
+                      executeLogin(vCode, vPass);
+                    }
+                  })
+                  .catch(function() {
+                    if (timer) clearTimeout(timer);
+                    if (attempt < 2) {
+                      setTimeout(function() { doFetch(attempt + 1); }, 600);
+                      return;
+                    }
+                    if (!executed && savedV) {
+                      executed = true;
+                      executeLogin(savedV, savedV);
+                    }
+                  });
               }
-
-              if (devMac) {
-                var sbUrl = 'https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?venueId=eq.' + encodeURIComponent(autoVenueId) +
-                  '&redeemedMac=ilike.' + encodeURIComponent(devMac) +
-                  '&status=in.(ACTIVE,REDEEMED,GENERATED)&order=redeemedAt.desc.nullslast&limit=1';
-
-                fetch(sbUrl, {
-                  headers: {
-                    'apikey': 'sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-                    'Authorization': 'Bearer sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR'
-                  }
-                })
-                .then(function(r) { return r.json(); })
-                .then(function(rows) {
-                  if (Array.isArray(rows) && rows.length > 0 && rows[0].displayCodeEnc) {
-                    var vCode = rows[0].displayCodeEnc;
-                    try {
-                      localStorage.setItem('wp-active-voucher', vCode);
-                      sessionStorage.setItem('wp-active-voucher', vCode);
-                    } catch(e){}
-                    executeLogin(vCode, vCode);
-                  } else {
-                    fetchBackendFallback();
-                  }
-                })
-                .catch(function(e) {
-                  fetchBackendFallback();
-                });
-              } else {
-                fetchBackendFallback();
-              }
+              doFetch(1);
             } else {
-              // No trustworthy venue target — fall back to the locally saved
-              // voucher/credentials instead of a venue-unscoped cloud lookup.
               if (savedV) {
                 executeLogin(savedV, savedV);
               } else if (savedU && savedP) {
@@ -2578,57 +2759,23 @@ $_rfc1321Md5Js
           localStorage.setItem('wp-device-mac', m);
         }
 
-        var cleanMac = (m && m.indexOf("\$(") === -1 && m.length >= 11) ? m.trim().toUpperCase() : null;
-        var cleanIp = (ip && ip.indexOf("\$(") === -1) ? ip.trim() : null;
-        var nowIso = new Date().toISOString();
+        var cleanMac = (m && m.indexOf("\$(") === -1 && m.length >= 11) ? m.trim().toUpperCase() : undefined;
+        var cleanIp = (ip && ip.indexOf("\$(") === -1) ? ip.trim() : undefined;
 
-        var patchBody = {
-          status: 'ACTIVE',
-          redeemedAt: nowIso
-        };
-        if (cleanMac) patchBody.redeemedMac = cleanMac;
-        if (cleanIp) patchBody.redeemedIp = cleanIp;
-
-        // 1. Always bind redeemedMac in Supabase so auto-rejoin succeeds when reconnecting
-        fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?displayCodeEnc=eq.' + encodeURIComponent(u), {
-          method: 'PATCH',
-          headers: {
-            'apikey': 'sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-            'Authorization': 'Bearer sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(patchBody)
+        // Idempotently bind MAC & confirm ACTIVE status via WavePass Backend
+        // (preserves original firstLoginAt & expiresAt on repeat rejoins/refreshes)
+        fetch('https://api.nexawavepass.com/api/v1/portal/voucher-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: u,
+            mac: cleanMac,
+            ip: cleanIp,
+            venueId: venueId || undefined,
+            venueSlug: "$slug" || undefined
+          }),
+          keepalive: true
         }).catch(function(){});
-
-        // 2. Post notification to Supabase once per session
-        var sentKey = 'wp-notif-sent-' + u;
-        var alreadySent = false;
-        try {
-          alreadySent = sessionStorage.getItem(sentKey) === 'true';
-        } catch(e){}
-
-        if (!alreadySent && venueId && venueId.indexOf('-') !== -1 && venueId.length > 20) {
-          try { sessionStorage.setItem(sentKey, 'true'); } catch(e){}
-          var notifId = 'vch_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
-          fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Notification', {
-            method: 'POST',
-            headers: {
-              'apikey': 'sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-              'Authorization': 'Bearer sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              id: notifId,
-              venueId: venueId,
-              type: 'VOUCHER',
-              title: 'Pass Active: ' + u,
-              body: 'Voucher ' + u + ' is connected on device ' + (cleanMac || 'client') + (cleanIp ? ' (' + cleanIp + ')' : '') + '.',
-              reference: 'VOUCHER_IN_USE:' + u + ':' + (cleanMac || 'unknown'),
-              read: false,
-              createdAt: nowIso
-            })
-          }).catch(function(){});
-        }
       }
 
       // Login succeeded: allow a fresh auto-rejoin attempt on the next disconnect.
@@ -3003,8 +3150,171 @@ $_rfc1321Md5Js
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const Text(
-              "Connect your MikroTik router to your venue. Choose the method that best matches your network setup.",
+              "Connect one or more MikroTik routers to your account. Vouchers sync automatically across all connected routers.",
               style: TextStyle(fontSize: 13, color: AppColors.textLight, height: 1.4),
+            ),
+            const SizedBox(height: 16),
+
+            // ─── MULTI-MIKROTIK FLEET MANAGER CARD ───
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: AppColors.white,
+                borderRadius: BorderRadius.circular(22),
+                border: Border.all(color: AppColors.cardBorder),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              "Connected MikroTik Routers (${_savedRouters.length})",
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w900,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              "Tap a router to configure it, or add more MikroTiks to this account.",
+                              style: TextStyle(fontSize: 11, color: AppColors.textLight),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: () => _showAddOrEditRouterDialog(),
+                        icon: const Icon(Icons.add_rounded, size: 16),
+                        label: const Text("Add", style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (_loadingRouters)
+                    const Center(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  else if (_savedRouters.isEmpty)
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.containerBg,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.router_outlined, size: 18, color: AppColors.textLight),
+                          SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              "No MikroTik saved yet. Tap 'Add' or use 'Find My Router' below to connect your first router.",
+                              style: TextStyle(fontSize: 11, color: AppColors.textLight),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    Column(
+                      children: _savedRouters.map((router) {
+                        final isActive = router.id == _activeRouterId;
+                        final isOnline = router.status == 'ONLINE';
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          decoration: BoxDecoration(
+                            color: isActive
+                                ? AppColors.accentGreen.withValues(alpha: 0.08)
+                                : AppColors.containerBg,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: isActive ? AppColors.accentGreen : AppColors.cardBorder,
+                              width: isActive ? 1.5 : 1,
+                            ),
+                          ),
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                            onTap: () => _selectRouterProfile(router),
+                            leading: Container(
+                              width: 10,
+                              height: 10,
+                              decoration: BoxDecoration(
+                                color: isOnline ? AppColors.accentGreen : AppColors.textLight,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            title: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    router.name,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800,
+                                      color: AppColors.primary,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (isActive) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.accentGreen,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      "ACTIVE",
+                                      style: TextStyle(fontSize: 9, fontWeight: FontWeight.w900, color: Colors.white),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            subtitle: Text(
+                              '${router.localIp}${router.tunnelEndpoint != null && router.tunnelEndpoint!.isNotEmpty ? ' • Tunnel' : ''}',
+                              style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppColors.textLight),
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.edit_outlined, size: 17, color: AppColors.primary),
+                                  tooltip: 'Edit router',
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () => _showAddOrEditRouterDialog(existing: router),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.delete_outline_rounded, size: 17, color: AppColors.accentRed),
+                                  tooltip: 'Remove router',
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () => _deleteRouterProfile(router),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                ],
+              ),
             ),
             const SizedBox(height: 20),
 

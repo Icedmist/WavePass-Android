@@ -269,24 +269,29 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
             } catch (_) {}
           }
 
-          // 3. Database synchronization
+          // 3. Database & multi-router fleet synchronization
+          final savedFleet = await RouterDiscoveryService.loadRouters();
           final venueForRouter = venue ?? (isSuperAdmin ? await SupabaseService.instance.getPrimaryVenue() : null);
           if (venueForRouter != null) {
             try {
               final res = await SupabaseService.instance.client
                   .from('Router')
                   .select('id, name, endpoint, status, connectionMode, lastSeen')
-                  .eq('venueId', venueForRouter['id'])
-                  .limit(1);
-              final list = res as List;
+                  .eq('venueId', venueForRouter['id']);
+              final list = (res as List)
+                  .where((r) => !(r['endpoint']?.toString() ?? '').contains('localhost') && !(r['endpoint']?.toString() ?? '').contains('127.0.0.1'))
+                  .toList();
+
+              final totalRouters = savedFleet.length > list.length ? savedFleet.length : list.length;
 
               if (list.isNotEmpty) {
                 final r = list.first as Map<String, dynamic>;
                 final rId = r['id']?.toString();
-                final isOnlineInDb = r['status']?.toString() == 'ONLINE';
-                final resolvedName = (lp != null && lp.identity.isNotEmpty)
+                final isOnlineInDb = list.any((item) => item['status']?.toString() == 'ONLINE');
+                final baseName = (lp != null && lp.identity.isNotEmpty)
                     ? lp.identity
                     : (r['name']?.toString() ?? 'MikroTik Gateway');
+                final resolvedName = totalRouters > 1 ? '$baseName (+${totalRouters - 1} more)' : baseName;
                 final resolvedEndpoint = lp != null ? lp.ip : (r['endpoint']?.toString() ?? localIp);
 
                 if (mounted) {
@@ -305,28 +310,35 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
                       .eq('id', rId)
                       .catchError((_) {});
                 }
-              } else if (lp != null) {
-                // Hardware online locally even though not registered in DB yet
+              } else if (lp != null || savedFleet.isNotEmpty) {
+                // Hardware online locally or saved fleet exists even though not registered in DB yet
+                final activeProf = savedFleet.isNotEmpty ? savedFleet.first : null;
+                final baseName = (lp != null && lp.identity.isNotEmpty)
+                    ? lp.identity
+                    : (activeProf?.name ?? 'MikroTik Gateway');
+                final resolvedName = savedFleet.length > 1 ? '$baseName (+${savedFleet.length - 1} more)' : baseName;
                 if (mounted) {
                   setState(() {
                     _hasRouter = true;
-                    _routerOnline = true;
-                    _routerName = lp.identity.isNotEmpty ? lp.identity : 'MikroTik Gateway';
-                    _routerEndpoint = lp.ip;
+                    _routerOnline = isHardwareOnline;
+                    _routerName = resolvedName;
+                    _routerEndpoint = lp?.ip ?? activeProf?.localIp ?? localIp;
                   });
                 }
-                // Auto-register in DB in background
-                SupabaseService.instance.client
-                    .from('Router')
-                    .insert({
-                      'venueId': venueForRouter['id'],
-                      'name': lp.identity.isNotEmpty ? lp.identity : 'MikroTik Gateway',
-                      'endpoint': lp.ip,
-                      'status': 'ONLINE',
-                      'connectionMode': 'local',
-                      'lastSeen': DateTime.now().toIso8601String(),
-                    })
-                    .catchError((_) {});
+                if (lp != null) {
+                  // Auto-register in DB in background
+                  SupabaseService.instance.client
+                      .from('Router')
+                      .insert({
+                        'venueId': venueForRouter['id'],
+                        'name': lp.identity.isNotEmpty ? lp.identity : 'MikroTik Gateway',
+                        'endpoint': lp.ip,
+                        'status': 'ONLINE',
+                        'connectionMode': 'local',
+                        'lastSeen': DateTime.now().toIso8601String(),
+                      })
+                      .catchError((_) {});
+                }
               } else {
                 if (mounted) {
                   setState(() {

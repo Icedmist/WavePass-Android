@@ -50,6 +50,8 @@ class _SellPassScreenState extends State<SellPassScreen> {
   String? _venueId;
   String? _venueName;
   String? _venueSlug;
+  List<RouterProfile> _routers = [];
+  String? _selectedRouterId; // null => All Connected Routers
 
   @override
   void initState() {
@@ -58,8 +60,21 @@ class _SellPassScreenState extends State<SellPassScreen> {
     VenueStateService.instance.venueNotifier.addListener(_onVenueChanged);
     _onVenueChanged();
     _onPlansChanged();
+    _loadRouters();
     if (VenueStateService.instance.currentPlans.isEmpty) {
       _loadPlans();
+    }
+  }
+
+  Future<void> _loadRouters() async {
+    final list = await RouterDiscoveryService.loadRouters();
+    if (mounted) {
+      setState(() {
+        _routers = list;
+        if (_selectedRouterId != null && !list.any((r) => r.id == _selectedRouterId)) {
+          _selectedRouterId = null;
+        }
+      });
     }
   }
 
@@ -219,18 +234,26 @@ class _SellPassScreenState extends State<SellPassScreen> {
         }
       }
 
-      // 2. Provision directly onto router hardware (LAN Direct / Cloud Tunnel)
+      // 2. Provision directly onto router hardware (all connected routers or selected router)
       String? directMode;
+      int routersSucceeded = 0;
+      int routersTotal = 0;
       try {
         final durationSec = (selectedPlan['durationSeconds'] as num?)?.toInt() ?? 3600;
-        final directRes = await RouterDiscoveryService.provisionVoucherDualRoute(
+        final targetRouters = _selectedRouterId == null
+            ? _routers
+            : _routers.where((r) => r.id == _selectedRouterId).toList();
+        final directRes = await RouterDiscoveryService.provisionVoucherToRouters(
           code: code,
           pass: password,
           profile: RouterDiscoveryService.profileForDuration(durationSec),
           sessionTimeoutSeconds: durationSec,
+          targetRouters: targetRouters.isNotEmpty ? targetRouters : null,
         );
         if (directRes['success'] == true) {
           directMode = directRes['mode']?.toString();
+          routersSucceeded = (directRes['succeededCount'] as num?)?.toInt() ?? 1;
+          routersTotal = (directRes['totalCount'] as num?)?.toInt() ?? 1;
         }
       } catch (e) {
         debugPrint('Direct router provisioning attempt: $e');
@@ -273,10 +296,13 @@ class _SellPassScreenState extends State<SellPassScreen> {
         _generatedPassword = password;
         _soldGenerated = false;
         _provisioned = provisioned;
+        final routerLabel = routersTotal > 1
+            ? '$routersSucceeded/$routersTotal routers'
+            : (directMode == 'local' ? 'LAN Direct' : 'Tunnel');
         _provisionDetail = directMode != null
-            ? "Live on router (${directMode == 'local' ? 'LAN Direct' : 'Tunnel'})${cloudOk ? ' + cloud' : ''}"
+            ? "Live on $routerLabel${cloudOk ? ' + cloud' : ''}"
             : cloudOk
-                ? 'Confirmed in cloud — router will sync'
+                ? 'Confirmed in cloud — routers will auto-sync'
                 : 'Not provisioned anywhere';
         _directProvisionMode = directMode;
         _directProvisionAttempted = true;
@@ -321,11 +347,15 @@ class _SellPassScreenState extends State<SellPassScreen> {
 
       String? directMode;
       try {
-        final directRes = await RouterDiscoveryService.provisionVoucherDualRoute(
+        final targetRouters = _selectedRouterId == null
+            ? _routers
+            : _routers.where((r) => r.id == _selectedRouterId).toList();
+        final directRes = await RouterDiscoveryService.provisionVoucherToRouters(
           code: code,
           pass: _generatedPassword ?? code,
           profile: RouterDiscoveryService.profileForDuration(durationSec),
           sessionTimeoutSeconds: durationSec,
+          targetRouters: targetRouters.isNotEmpty ? targetRouters : null,
         );
         if (directRes['success'] == true) directMode = directRes['mode']?.toString();
       } catch (e) {
@@ -567,6 +597,45 @@ class _SellPassScreenState extends State<SellPassScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (_generatedCode == null) ...[
+              if (_routers.length > 1) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  decoration: BoxDecoration(
+                    color: AppColors.containerBg,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: AppColors.cardBorder),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.router_rounded, size: 16, color: AppColors.accentGreen),
+                      const SizedBox(width: 8),
+                      const Text('Target:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.textLight)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: DropdownButton<String?>(
+                          value: _selectedRouterId,
+                          isExpanded: true,
+                          isDense: true,
+                          underline: const SizedBox.shrink(),
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: AppColors.primary),
+                          items: [
+                            DropdownMenuItem<String?>(
+                              value: null,
+                              child: Text('All Connected Routers (${_routers.length})'),
+                            ),
+                            ..._routers.map((r) => DropdownMenuItem<String?>(
+                                  value: r.id,
+                                  child: Text('${r.name} (${r.localIp})'),
+                                )),
+                          ],
+                          onChanged: (val) => setState(() => _selectedRouterId = val),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               // Customization Toggle
               InkWell(
                 onTap: () => setState(() => _showCustomSettings = !_showCustomSettings),

@@ -108,6 +108,10 @@ class SessionService {
         await prefs.remove(RouterDiscoveryService.keyRouterTunnelEndpoint);
         await prefs.remove(RouterDiscoveryService.keyRouterUsername);
         await prefs.remove(RouterDiscoveryService.keyRouterPassword);
+        await prefs.remove(RouterDiscoveryService.keyRoutersList);
+        await prefs.remove(RouterDiscoveryService.keyActiveRouterId);
+        RouterDiscoveryService.routersNotifier.value = const [];
+        RouterDiscoveryService.activeRouterIdNotifier.value = null;
         await ActivationCodeService.instance.clearCache();
       }
       // Never wipe venue identity or voucher history on simple session expiration:

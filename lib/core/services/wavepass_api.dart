@@ -201,7 +201,9 @@ class WavePassApi {
             'issuedAt': DateTime.now().toIso8601String(),
           });
         }
-        await SupabaseService.instance.client.from('Voucher').upsert(rows, onConflict: 'codeHash');
+        await SupabaseService.instance.client
+            .from('Voucher')
+            .upsert(rows, onConflict: 'codeHash', ignoreDuplicates: true);
         return {
           'created': rows.length,
           'vouchers': rows.map((r) => {'code': r['displayCodeEnc']}).toList(),
@@ -211,6 +213,34 @@ class WavePassApi {
       }
     }
     return {'created': 0, 'vouchers': []};
+  }
+
+  /// Syncs voucher lifecycle state (in_use/ACTIVE, expired/EXPIRED, MAC/IP/usedAt) back to backend DB.
+  Future<Map<String, dynamic>> syncVouchers({
+    required String venueId,
+    required List<Map<String, dynamic>> vouchers,
+  }) {
+    return _post('/api/v1/vouchers/sync', {
+      'venueId': venueId,
+      'vouchers': vouchers,
+    });
+  }
+
+  /// Records a voucher login/activation event in backend DB (sets ACTIVE, binds MAC/IP, recalculates expiresAt).
+  Future<Map<String, dynamic>> recordVoucherLogin({
+    required String code,
+    String? mac,
+    String? ip,
+    String? venueId,
+    String? routerId,
+  }) {
+    return _post('/api/v1/portal/voucher-login', {
+      'code': code,
+      'mac': ?mac,
+      'ip': ?ip,
+      'venueId': ?venueId,
+      'routerId': ?routerId,
+    });
   }
 
   /// Non-consuming cloud existence check for a single code.
@@ -398,6 +428,10 @@ class WavePassApi {
     required String endpoint,
     required String connectionMode,
     String? rosVersion,
+    String? localIp,
+    String? username,
+    String? password,
+    String? tunnelEndpoint,
   }) {
     return _post('/api/v1/routers', {
       'venueId': venueId,
@@ -405,7 +439,44 @@ class WavePassApi {
       'endpoint': endpoint,
       'connectionMode': connectionMode,
       'rosVersion': ?rosVersion,
+      'localIp': ?localIp,
+      'username': ?username,
+      'password': ?password,
+      'tunnelEndpoint': ?tunnelEndpoint,
     });
+  }
+
+  Future<Map<String, dynamic>> updateRouter(
+    String routerId, {
+    String? name,
+    String? endpoint,
+    String? connectionMode,
+    String? rosVersion,
+    String? localIp,
+    String? username,
+    String? password,
+    String? tunnelEndpoint,
+  }) {
+    return _patch('/api/v1/routers/${Uri.encodeComponent(routerId)}', {
+      'name': ?name,
+      'endpoint': ?endpoint,
+      'connectionMode': ?connectionMode,
+      'rosVersion': ?rosVersion,
+      'localIp': ?localIp,
+      'username': ?username,
+      'password': ?password,
+      'tunnelEndpoint': ?tunnelEndpoint,
+    });
+  }
+
+  Future<Map<String, dynamic>> deleteRouter(String routerId) async {
+    final res = await http
+        .delete(
+          Uri.parse('$_base/api/v1/routers/${Uri.encodeComponent(routerId)}'),
+          headers: await _authHeaders(),
+        )
+        .timeout(_timeout);
+    return _decode(res);
   }
 
   Future<Map<String, dynamic>> updateProfile({

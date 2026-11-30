@@ -57,7 +57,7 @@ class UserAppStateService {
         await VenueStateService.instance.refreshPlans();
       }
 
-      // 2. Router configuration rehydration
+      // 2. Router configuration rehydration (single + multi-MikroTik fleet)
       final router = data['routerConfig'] as Map<String, dynamic>? ??
           (data['routerConfig'] is String ? jsonDecode(data['routerConfig'] as String) : null);
       if (router is Map) {
@@ -69,6 +69,21 @@ class UserAppStateService {
         if (user != null && user.isNotEmpty) await prefs.setString(RouterDiscoveryService.keyRouterUsername, user);
         if (pass != null && pass.isNotEmpty) await prefs.setString(RouterDiscoveryService.keyRouterPassword, pass);
         if (tunnel != null && tunnel.isNotEmpty) await prefs.setString(RouterDiscoveryService.keyRouterTunnelEndpoint, tunnel);
+
+        final rawRouters = router['routers'];
+        final activeRouterId = router['activeRouterId']?.toString();
+        if (rawRouters is List && rawRouters.isNotEmpty) {
+          final parsed = rawRouters
+              .whereType<Map>()
+              .map((m) => RouterProfile.fromJson(Map<String, dynamic>.from(m)))
+              .toList();
+          if (parsed.isNotEmpty) {
+            await RouterDiscoveryService.hydrateRoutersFromCloud(
+              parsed,
+              activeRouterId: activeRouterId,
+            );
+          }
+        }
       }
 
       // 3. Captive portal branding rehydration
@@ -139,11 +154,15 @@ class UserAppStateService {
           prefs.getString(VenueStateService.keyVenueId) ??
           prefs.getString(VenueStateService.keyLegacyVenueId);
 
+      final savedRouters = await RouterDiscoveryService.loadRouters();
+      final activeRouterId = prefs.getString(RouterDiscoveryService.keyActiveRouterId);
       final routerConfig = {
         'localIp': prefs.getString(RouterDiscoveryService.keyRouterLocalIp) ?? '192.168.88.1',
         'username': prefs.getString(RouterDiscoveryService.keyRouterUsername) ?? 'admin',
         'password': prefs.getString(RouterDiscoveryService.keyRouterPassword) ?? '',
         'tunnelEndpoint': prefs.getString(RouterDiscoveryService.keyRouterTunnelEndpoint) ?? '',
+        'activeRouterId': activeRouterId,
+        'routers': savedRouters.map((r) => r.toJson()).toList(),
       };
 
       final savedTemplate = prefs.getString('wavepass_portal_template');

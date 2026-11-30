@@ -229,16 +229,18 @@ class _BatchVouchersScreenState extends State<BatchVouchersScreen> {
       final durationSec = (selectedPlan['durationSeconds'] as num?)?.toInt() ?? 3600;
       final profileName = RouterDiscoveryService.profileForDuration(durationSec);
 
-      // Synchronously provision batch vouchers to router hardware (LAN Direct / Cloud Tunnel)
+      // Synchronously provision batch vouchers across all connected routers on this account
       int routerPushed = 0;
       String? routerMode;
+      final connectedRouters = await RouterDiscoveryService.loadRouters();
       for (final item in compiled) {
         try {
-          final res = await RouterDiscoveryService.provisionVoucherDualRoute(
+          final res = await RouterDiscoveryService.provisionVoucherToRouters(
             code: item['code'] as String,
             pass: item['password'] as String?,
             profile: profileName,
             sessionTimeoutSeconds: durationSec,
+            targetRouters: connectedRouters.isNotEmpty ? connectedRouters : null,
           );
           if (res['success'] == true) {
             routerPushed++;

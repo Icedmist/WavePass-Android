@@ -70,10 +70,52 @@ class _RouterDiagnosticsScreenState extends State<RouterDiagnosticsScreen> {
           .map((r) => r is Map<String, dynamic> ? r : Map<String, dynamic>.from(r as Map))
           .toList();
 
+      // Merge locally configured multi-MikroTik profiles with backend routers
+      final localProfiles = await RouterDiscoveryService.loadRouters(syncBackend: true);
+      final List<Map<String, dynamic>> merged = [];
+      final seenIds = <String>{};
+
+      for (final r in mapped) {
+        final id = r['id']?.toString() ?? '';
+        final ep = r['endpoint']?.toString() ?? '';
+        if (ep.contains('localhost') || ep.contains('127.0.0.1')) continue;
+        final localMatch = localProfiles.where((lp) => lp.id == id).firstOrNull;
+        merged.add({
+          ...r,
+          if (localMatch != null) 'localIp': localMatch.localIp,
+          if (localMatch != null) 'username': localMatch.username,
+          if (localMatch != null) 'password': localMatch.password,
+          if (localMatch?.tunnelEndpoint != null) 'tunnelEndpoint': localMatch!.tunnelEndpoint,
+        });
+        if (id.isNotEmpty) seenIds.add(id);
+      }
+
+      for (final lp in localProfiles) {
+        if (!seenIds.contains(lp.id)) {
+          merged.add({
+            'id': lp.id,
+            'name': lp.name,
+            'endpoint': lp.effectiveEndpoint,
+            'localIp': lp.localIp,
+            'tunnelEndpoint': lp.tunnelEndpoint,
+            'username': lp.username,
+            'password': lp.password,
+            'connectionMode': lp.connectionMode,
+            'rosVersion': lp.rosVersion ?? 'RouterOS v7',
+            'status': lp.status,
+            'lastSeen': lp.lastSeen,
+          });
+        }
+      }
+
+      final activeId = RouterDiscoveryService.activeRouterIdNotifier.value;
       setState(() {
-        _routers = mapped;
-        if (mapped.isNotEmpty) {
-          _selectedRouter = mapped.first;
+        _routers = merged;
+        if (merged.isNotEmpty) {
+          _selectedRouter = merged.firstWhere(
+            (r) => r['id']?.toString() == activeId,
+            orElse: () => merged.first,
+          );
         } else {
           _selectedRouter = null;
         }
@@ -91,12 +133,36 @@ class _RouterDiagnosticsScreenState extends State<RouterDiagnosticsScreen> {
   Future<void> _probeDualConnection() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final localIp = prefs.getString(RouterDiscoveryService.keyRouterLocalIp) ?? '192.168.88.1';
-      final configuredEndpoint = _selectedRouter?['endpoint']?.toString();
-      final tunnelEndpoint = prefs.getString(RouterDiscoveryService.keyRouterTunnelEndpoint) ??
-          (configuredEndpoint != null && !configuredEndpoint.contains('192.168.') ? configuredEndpoint : null);
-      final username = prefs.getString(RouterDiscoveryService.keyRouterUsername) ?? 'admin';
-      final password = prefs.getString(RouterDiscoveryService.keyRouterPassword) ?? '';
+      final selectedLocalIp = _selectedRouter?['localIp']?.toString().trim();
+      final configuredEndpoint = _selectedRouter?['endpoint']?.toString().trim();
+      final derivedFromEndpoint = (configuredEndpoint != null &&
+              configuredEndpoint.isNotEmpty &&
+              !configuredEndpoint.contains('tunnel') &&
+              !configuredEndpoint.contains('nexawavepass.com'))
+          ? configuredEndpoint
+              .replaceAll('http://', '')
+              .replaceAll('https://', '')
+              .replaceAll('api://', '')
+              .split('/')
+              .first
+          : null;
+      final localIp = (selectedLocalIp != null && selectedLocalIp.isNotEmpty)
+          ? selectedLocalIp
+          : (derivedFromEndpoint ?? prefs.getString(RouterDiscoveryService.keyRouterLocalIp) ?? '192.168.88.1');
+      final selectedTunnel = _selectedRouter?['tunnelEndpoint']?.toString().trim();
+      final tunnelEndpoint = (selectedTunnel != null && selectedTunnel.isNotEmpty)
+          ? selectedTunnel
+          : (configuredEndpoint != null && (configuredEndpoint.contains('tunnel') || configuredEndpoint.contains('nexawavepass.com'))
+              ? configuredEndpoint
+              : prefs.getString(RouterDiscoveryService.keyRouterTunnelEndpoint));
+      final selectedUser = _selectedRouter?['username']?.toString().trim();
+      final username = (selectedUser != null && selectedUser.isNotEmpty)
+          ? selectedUser
+          : (prefs.getString(RouterDiscoveryService.keyRouterUsername) ?? 'admin');
+      final selectedPass = _selectedRouter?['password']?.toString();
+      final password = (selectedPass != null && selectedPass.isNotEmpty)
+          ? selectedPass
+          : (prefs.getString(RouterDiscoveryService.keyRouterPassword) ?? '');
 
       final dual = await RouterDiscoveryService.checkDualConnection(
         localIp: localIp,
@@ -773,29 +839,54 @@ class _RouterDiagnosticsScreenState extends State<RouterDiagnosticsScreen> {
             ),
           ),
 
-        // Multiple routers picker if venue has > 1
-        if (_routers.length > 1)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 16),
-            child: DropdownButtonFormField<String>(
-              key: ValueKey('router_${router['id']}'),
-              initialValue: router['id']?.toString(),
-              decoration: const InputDecoration(labelText: 'Select Router', border: OutlineInputBorder()),
-              items: _routers
-                  .map((r) => DropdownMenuItem(
-                        value: r['id']?.toString(),
-                        child: Text(r['name']?.toString() ?? r['id'].toString()),
-                      ))
-                  .toList(),
-              onChanged: (id) {
-                if (id != null) {
-                  setState(() {
-                    _selectedRouter = _routers.firstWhere((r) => r['id']?.toString() == id);
-                  });
-                }
-              },
-            ),
+        // Multiple routers picker + Add Router shortcut
+        Padding(
+          padding: const EdgeInsets.only(bottom: 16),
+          child: Row(
+            children: [
+              if (_routers.length > 1)
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    key: ValueKey('router_${router['id']}'),
+                    initialValue: router['id']?.toString(),
+                    decoration: InputDecoration(
+                      labelText: 'Active Router (${_routers.length} connected)',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: _routers
+                        .map((r) => DropdownMenuItem(
+                              value: r['id']?.toString(),
+                              child: Text(
+                                '${r['name'] ?? r['id']} (${r['localIp'] ?? r['endpoint'] ?? ''})',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ))
+                        .toList(),
+                    onChanged: (id) async {
+                      if (id != null) {
+                        setState(() {
+                          _selectedRouter = _routers.firstWhere((r) => r['id']?.toString() == id);
+                        });
+                        await RouterDiscoveryService.setActiveRouter(id);
+                        _probeDualConnection();
+                      }
+                    },
+                  ),
+                ),
+              if (_routers.length > 1) const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () => context.push(AppRouter.routerSetup),
+                icon: const Icon(Icons.add_rounded, size: 16),
+                label: Text(_routers.length > 1 ? 'Manage' : 'Add Another Router', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+            ],
           ),
+        ),
 
         // Router Overview Card
         Container(

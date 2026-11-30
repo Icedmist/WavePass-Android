@@ -588,7 +588,7 @@ class _VoucherHistorySheetState extends State<VoucherHistorySheet> {
                                                 Expanded(
                                                   child: Text(
                                                     item.isOnline
-                                                        ? "Connected: MAC ${item.mac ?? 'Unknown'} • IP ${item.ip ?? '—'}"
+                                                        ? "Connected${item.routerName != null && item.routerName!.isNotEmpty ? ' [${item.routerName}]' : ''}: MAC ${item.mac ?? 'Unknown'} • IP ${item.ip ?? '—'}"
                                                         : "Redeemed (Offline / Idle): Last MAC ${item.mac ?? '—'} • Last IP ${item.ip ?? '—'}",
                                                     style: TextStyle(
                                                       fontSize: 10,

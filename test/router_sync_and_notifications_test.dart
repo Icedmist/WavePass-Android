@@ -15,8 +15,10 @@ void main() {
       expect(script, contains('/file remove wp_sync.rsc'));
     });
 
-    test('onLoginScript and cleanupScriptSource share WP: prefix and guard non-WavePass bindings', () {
-      expect(RouterDiscoveryService.onLoginScript, contains('type=bypassed comment=("WP:" . \$u)'));
+    test('onLoginScript uses MAC lock + voucher-login callback and cleanupScriptSource guards legacy WP: bindings', () {
+      expect(RouterDiscoveryService.onLoginScript, contains('mac-address=\$curMac'));
+      expect(RouterDiscoveryService.onLoginScript, contains('https://api.nexawavepass.com/api/v1/portal/voucher-login'));
+      expect(RouterDiscoveryService.onLoginScript, isNot(contains('ip-binding add')));
       expect(RouterDiscoveryService.cleanupScriptSource, contains('[:pick \$bc 0 3] = "WP:"'));
       expect(RouterDiscoveryService.cleanupScriptSource, contains('[:pick \$bc 3 [:len \$bc]]'));
     });

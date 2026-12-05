@@ -11,6 +11,7 @@ import '../core/services/venue_state_service.dart';
 import '../core/services/voucher_history_service.dart';
 import '../core/services/router_discovery_service.dart';
 import '../core/services/activation_code_service.dart';
+import '../core/services/staff_role_service.dart';
 import '../core/services/session_service.dart';
 import '../core/services/biometric_auth_service.dart';
 import '../core/services/user_app_state_service.dart';
@@ -122,6 +123,7 @@ class _LoginScreenState extends State<LoginScreen> {
         await VenueStateService.instance.refreshPlans();
         await VoucherHistoryService.instance.fetchFullVoucherActivity();
         await ActivationCodeService.instance.isAccountActivated(email);
+        await StaffRoleService.instance.refreshRole(email: email);
         await SessionService.instance.recordLogin(email);
         if (_biometricsEnabled) {
           await BiometricAuthService.instance.enrollBiometrics(email: email, password: password);

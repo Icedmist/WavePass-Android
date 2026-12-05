@@ -866,13 +866,6 @@ class _AccountCenterScreenState extends State<AccountCenterScreen> {
                   ),
                 ),
                 const SizedBox(height: 16),
-
-                const Center(
-                  child: Text(
-                    'Built by Nexa Digital Nexus Point • techwithnexa.com',
-                    style: TextStyle(fontSize: 11, color: AppColors.textLight),
-                  ),
-                ),
               ],
             ),
     );

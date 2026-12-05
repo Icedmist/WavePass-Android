@@ -470,5 +470,78 @@ void main() {
       expect(history.any((v) => v.code == 'WP-PURGE-EXPIRED'), isFalse);
       expect(history.any((v) => v.code == 'WP-PURGE-ACTIVE'), isTrue);
     });
+
+    test('formatLifecycleDuration formats months, days, or clock time instead of raw hours', () {
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(days: 30), includeClock: false), '1 month');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(days: 60), includeClock: false), '2 months');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(days: 35), includeClock: false), '1 month 5 days');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(days: 7), includeClock: false), '7 days');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(days: 1), includeClock: false), '1 day');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(days: 6, hours: 23, minutes: 45)), '6 days 23:45');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(hours: 2, minutes: 30)), '02:30:00');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(minutes: 30), includeClock: false), '30m');
+      expect(VoucherRecord.formatLifecycleDuration(const Duration(seconds: 45)), '45s');
+    });
+
+    test('VoucherRecord shows pass life and remaining life whether activated or unused', () {
+      final now = DateTime.now();
+
+      // Unused 30-day pass (no expiresAt) still exposes passLifeFormatted as 1 month
+      final rawHoursPattern = RegExp(r'\d+h\b');
+      final unusedMonth = VoucherRecord(
+        code: 'WP-LIFE-UNUSED',
+        planTitle: 'Monthly',
+        price: '₦5000',
+        durationSeconds: 30 * 86400,
+        createdAt: now,
+        status: 'unused',
+      );
+      expect(unusedMonth.passLifeFormatted, '1 month');
+      expect(rawHoursPattern.hasMatch(unusedMonth.passLifeFormatted), isFalse);
+
+      // Unused 7-day pass with 30-day shelf expiry shows days/months (not 719h)
+      final unusedWithShelf = VoucherRecord(
+        code: 'WP-LIFE-SHELF',
+        planTitle: 'Weekly',
+        price: '₦1500',
+        durationSeconds: 7 * 86400,
+        createdAt: now,
+        expiresAt: now.add(const Duration(days: 30)),
+        status: 'unused',
+      );
+      expect(unusedWithShelf.passLifeFormatted, '7 days');
+      expect(rawHoursPattern.hasMatch(unusedWithShelf.remainingTimeFormatted), isFalse);
+      expect(
+        unusedWithShelf.remainingTimeFormatted.contains('month') ||
+            unusedWithShelf.remainingTimeFormatted.contains('day'),
+        isTrue,
+      );
+
+      // Activated 7-day pass used 1 hour ago shows days + clock time, never raw hours
+      final activeWeek = VoucherRecord(
+        code: 'WP-LIFE-ACTIVE',
+        planTitle: 'Weekly',
+        price: '₦1500',
+        durationSeconds: 7 * 86400,
+        createdAt: now.subtract(const Duration(hours: 2)),
+        usedAt: now.subtract(const Duration(hours: 1)),
+        status: 'in_use',
+      );
+      expect(activeWeek.passLifeFormatted, '7 days');
+      expect(activeWeek.remainingTimeFormatted.startsWith('6 days '), isTrue);
+      expect(rawHoursPattern.hasMatch(activeWeek.remainingTimeFormatted), isFalse);
+
+      // Activated 2-hour pass without usedAt still returns non-empty clock time remaining
+      final activeNoUsedAt = VoucherRecord(
+        code: 'WP-LIFE-NO-USED',
+        planTitle: '2 Hours',
+        price: '₦200',
+        durationSeconds: 7200,
+        createdAt: now,
+        status: 'in_use',
+      );
+      expect(activeNoUsedAt.passLifeFormatted, '02:00:00');
+      expect(activeNoUsedAt.remainingTimeFormatted, '02:00:00');
+    });
   });
 }

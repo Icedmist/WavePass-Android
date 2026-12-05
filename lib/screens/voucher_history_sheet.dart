@@ -614,8 +614,8 @@ class _VoucherHistorySheetState extends State<VoucherHistorySheet> {
                                                 Expanded(
                                                   child: Text(
                                                     item.remainingTimeFormatted.isNotEmpty
-                                                        ? "Uptime: ${item.uptimeFormatted}  •  Data: ${item.dataTransferredFormatted}  •  ${item.remainingTimeFormatted} remaining"
-                                                        : "Uptime: ${item.uptimeFormatted}  •  Data: ${item.dataTransferredFormatted}",
+                                                        ? "Life: ${item.remainingTimeFormatted} left (${item.passLifeFormatted})  •  Uptime: ${item.uptimeFormatted}  •  Data: ${item.dataTransferredFormatted}"
+                                                        : "Life: ${item.passLifeFormatted}  •  Uptime: ${item.uptimeFormatted}  •  Data: ${item.dataTransferredFormatted}",
                                                     style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppColors.primary),
                                                   ),
                                                 ),
@@ -624,15 +624,19 @@ class _VoucherHistorySheetState extends State<VoucherHistorySheet> {
                                           ],
                                         ),
                                       ),
-                                    ] else if (effectiveStatus == 'unused' && item.remainingTime != null) ...[
+                                    ] else if (effectiveStatus == 'unused') ...[
                                       const SizedBox(height: 6),
                                       Row(
                                         children: [
                                           const Icon(Icons.timer_outlined, size: 12, color: AppColors.textLight),
                                           const SizedBox(width: 4),
-                                          Text(
-                                            "Expires in: ${item.remainingTimeFormatted}",
-                                            style: const TextStyle(fontSize: 10, color: AppColors.textLight),
+                                          Expanded(
+                                            child: Text(
+                                              item.remainingTimeFormatted.isNotEmpty
+                                                  ? "Life: ${item.passLifeFormatted} (Not activated)  •  Valid for: ${item.remainingTimeFormatted}"
+                                                  : "Life: ${item.passLifeFormatted} (Not activated)",
+                                              style: const TextStyle(fontSize: 10, color: AppColors.textLight),
+                                            ),
                                           ),
                                         ],
                                       ),
@@ -642,9 +646,11 @@ class _VoucherHistorySheetState extends State<VoucherHistorySheet> {
                                         children: [
                                           const Icon(Icons.history_rounded, size: 12, color: AppColors.textLight),
                                           const SizedBox(width: 4),
-                                          Text(
-                                            "Used: ${item.uptimeFormatted}  •  Transferred: ${item.dataTransferredFormatted}",
-                                            style: const TextStyle(fontSize: 10, color: AppColors.textLight),
+                                          Expanded(
+                                            child: Text(
+                                              "Life: ${item.passLifeFormatted} (Expired)  •  Used: ${item.uptimeFormatted}  •  Transferred: ${item.dataTransferredFormatted}",
+                                              style: const TextStyle(fontSize: 10, color: AppColors.textLight),
+                                            ),
                                           ),
                                         ],
                                       ),

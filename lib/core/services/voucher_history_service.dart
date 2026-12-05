@@ -71,22 +71,82 @@ class VoucherRecord {
     return '${(totalBytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
+  /// Formats a duration in months, days, or clock time (never raw multi-day hours).
+  /// - >= 30 days: `1 month`, `1 month 5 days`, `2 months`
+  /// - 1..29 days: `7 days` (or `6 days 23:45` when [includeClock] is true and sub-day time remains)
+  /// - < 1 day: `HH:MM:SS` for >= 1 hour (e.g. `02:00:00`), `Xm Ys` / `Xm` for < 1 hour, `Xs` for < 1 min
+  static String formatLifecycleDuration(Duration duration, {bool includeClock = true}) {
+    final totalSec = duration.inSeconds;
+    if (totalSec <= 0) return '0s';
+
+    const secPerDay = 86400;
+    const secPerMonth = 30 * secPerDay;
+
+    final months = totalSec ~/ secPerMonth;
+    final afterMonths = totalSec % secPerMonth;
+    final days = afterMonths ~/ secPerDay;
+    final afterDays = afterMonths % secPerDay;
+    final hours = afterDays ~/ 3600;
+    final mins = (afterDays % 3600) ~/ 60;
+    final secs = afterDays % 60;
+
+    String two(int n) => n.toString().padLeft(2, '0');
+
+    if (months > 0) {
+      final monthLabel = months == 1 ? '1 month' : '$months months';
+      if (days > 0) {
+        final dayLabel = days == 1 ? '1 day' : '$days days';
+        return '$monthLabel $dayLabel';
+      }
+      return monthLabel;
+    }
+
+    if (days > 0) {
+      final dayLabel = days == 1 ? '1 day' : '$days days';
+      if (includeClock && (hours > 0 || mins > 0)) {
+        return '$dayLabel ${two(hours)}:${two(mins)}';
+      }
+      return dayLabel;
+    }
+
+    if (hours > 0) {
+      return '${two(hours)}:${two(mins)}:${two(secs)}';
+    }
+    if (mins > 0) {
+      return (includeClock && secs > 0) ? '${mins}m ${two(secs)}s' : '${mins}m';
+    }
+    return '${secs}s';
+  }
+
+  /// Total configured life of this voucher pass in months, days, or time (never raw hours).
+  String get passLifeFormatted =>
+      formatLifecycleDuration(Duration(seconds: durationSeconds), includeClock: false);
+
   String get uptimeFormatted {
     if (uptime != null && uptime!.isNotEmpty && uptime != '0s') return uptime!;
     if (usedAt == null) return '0s';
     final elapsed = DateTime.now().difference(usedAt!).inSeconds;
     if (elapsed <= 0) return '0s';
-    if (elapsed < 60) return '${elapsed}s';
-    if (elapsed < 3600) return '${elapsed ~/ 60}m ${elapsed % 60}s';
-    return '${elapsed ~/ 3600}h ${(elapsed % 3600) ~/ 60}m';
+    return formatLifecycleDuration(Duration(seconds: elapsed));
   }
 
   Duration? get remainingTime {
-    final s = status.toLowerCase().trim();
-    if ((s == 'in_use' || s == 'active' || s == 'redeemed') && usedAt != null) {
-      final rem = Duration(seconds: durationSeconds) - DateTime.now().difference(usedAt!);
-      return rem.isNegative ? Duration.zero : rem;
-    } else if (s == 'unused' && expiresAt != null) {
+    final eff = effectiveStatus;
+    if (eff == 'expired') return Duration.zero;
+    if (eff == 'in_use') {
+      if (usedAt != null) {
+        final rem = Duration(seconds: durationSeconds) - DateTime.now().difference(usedAt!);
+        return rem.isNegative ? Duration.zero : rem;
+      }
+      if (expiresAt != null) {
+        final rem = expiresAt!.difference(DateTime.now());
+        if (rem.isNegative) return Duration.zero;
+        final cap = Duration(seconds: durationSeconds);
+        return rem > cap ? cap : rem;
+      }
+      return Duration(seconds: durationSeconds);
+    }
+    if (eff == 'unused' && expiresAt != null) {
       final rem = expiresAt!.difference(DateTime.now());
       return rem.isNegative ? Duration.zero : rem;
     }
@@ -96,10 +156,8 @@ class VoucherRecord {
   String get remainingTimeFormatted {
     final rem = remainingTime;
     if (rem == null) return '';
-    final totalSec = rem.inSeconds;
-    if (totalSec < 60) return '${totalSec}s left';
-    if (totalSec < 3600) return '${totalSec ~/ 60}m ${totalSec % 60}s left';
-    return '${totalSec ~/ 3600}h ${(totalSec % 3600) ~/ 60}m left';
+    if (rem.inSeconds <= 0) return 'Expired';
+    return formatLifecycleDuration(rem);
   }
 
   bool get isExpired {

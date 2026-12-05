@@ -14,7 +14,7 @@ class PrivacyScreen extends StatelessWidget {
     ('07 / YOUR RIGHTS', 'Access, correction, export, or deletion: email support@nexawavepass.com with your venue and MAC. We respond within 30 days, subject to legal retention (e.g., payment audit).'),
     ('08 / CHILDREN', 'Not directed to children under 13. Venues must obtain guardian consent where required by local law before issuing passes to minors.'),
     ('09 / INTERNATIONAL', 'Data is hosted in secure cloud and processed in Nigeria (venues). Paystack transfers are NGN-only. By using WavePass, you consent to this processing.'),
-    ('10 / CONTACT', 'Controller: Nexa Digital Nexus Point (techwithnexa.com) • DPO: support@nexawavepass.com. Updates posted here 30 days before effective date.'),
+    ('10 / CONTACT', 'Controller: WavePass • DPO: support@nexawavepass.com. Updates posted here 30 days before effective date.'),
   ];
 
   @override

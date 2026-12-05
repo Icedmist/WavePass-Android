@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../core/router/app_router.dart';
 import '../core/services/activation_code_service.dart';
 import '../core/services/notification_service.dart';
@@ -17,8 +19,9 @@ class VenueActivationScreen extends StatefulWidget {
   State<VenueActivationScreen> createState() => _VenueActivationScreenState();
 }
 
-class _VenueActivationScreenState extends State<VenueActivationScreen> {
+class _VenueActivationScreenState extends State<VenueActivationScreen> with WidgetsBindingObserver {
   final _codeCtrl = TextEditingController();
+  final _payEmailCtrl = TextEditingController();
   final _reqNameCtrl = TextEditingController();
   final _reqEmailCtrl = TextEditingController();
   final _reqPhoneCtrl = TextEditingController();
@@ -31,17 +34,40 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
   String? _requestMessage;
   bool _requestSent = false;
 
+  // Automatic Paystack activation state
+  bool _isYearlyPlan = true; // Default to ₦70,000/yr (saves ₦14,000)
+  int _selectedMonths = 1; // 1–11 months at ₦7,000/month
+  bool _isStartingPaystack = false;
+  bool _isVerifyingPayment = false;
+  String? _pendingPaymentRef;
+  String? _paymentStatusMsg;
+  String? _paymentErrorMsg;
+  Timer? _paymentPollTimer;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _forwardIfActivated();
     _prefillEmail();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _pendingPaymentRef != null && !_isVerifyingPayment) {
+      _verifyPendingPayment(silent: true);
+    }
   }
 
   Future<void> _prefillEmail() async {
     final email = await _currentEmail();
     if (email.isNotEmpty && mounted) {
-      setState(() => _reqEmailCtrl.text = email);
+      setState(() {
+        _reqEmailCtrl.text = email;
+        if (_payEmailCtrl.text.isEmpty) {
+          _payEmailCtrl.text = email;
+        }
+      });
     }
   }
 
@@ -56,19 +82,154 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
       return;
     }
     if (lastExpired != null) {
-      setState(() => _expiryNotice = 'Your previous activation expired on $lastExpired. Redeem a new monthly code to resume all activity.');
+      setState(() => _expiryNotice = 'Your previous activation expired on $lastExpired. Pay with Paystack below or redeem a code to resume all activity.');
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _paymentPollTimer?.cancel();
     _codeCtrl.dispose();
+    _payEmailCtrl.dispose();
     _reqNameCtrl.dispose();
     _reqEmailCtrl.dispose();
     _reqPhoneCtrl.dispose();
     _reqVenueCtrl.dispose();
     _reqMsgCtrl.dispose();
     super.dispose();
+  }
+
+  int get _selectedPriceNgn => ActivationCodeService.calculatePriceNgn(
+        isYearly: _isYearlyPlan,
+        months: _selectedMonths,
+      );
+
+  Future<void> _handlePayWithPaystack() async {
+    final inputEmail = _payEmailCtrl.text.trim();
+    final email = inputEmail.isNotEmpty ? inputEmail : await _currentEmail();
+    if (email.isEmpty || !email.contains('@')) {
+      setState(() {
+        _paymentErrorMsg = 'Please enter a valid email address for your Paystack receipt and auto-activation.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isStartingPaystack = true;
+      _paymentErrorMsg = null;
+      _paymentStatusMsg = null;
+    });
+
+    final currentVenue = VenueStateService.instance.currentVenue;
+    final res = await ActivationCodeService.instance.initializeActivationPayment(
+      email: email,
+      isYearly: _isYearlyPlan,
+      months: _selectedMonths,
+      venueId: currentVenue?['id']?.toString(),
+      venueName: currentVenue?['name']?.toString(),
+    );
+
+    if (!mounted) return;
+
+    if (res['ok'] == true && res['authorizationUrl'] != null && res['reference'] != null) {
+      final ref = res['reference'].toString();
+      final url = res['authorizationUrl'].toString();
+      setState(() {
+        _isStartingPaystack = false;
+        _pendingPaymentRef = ref;
+        _paymentStatusMsg =
+            'Paystack checkout opened (${ActivationCodeService.formatNaira(_selectedPriceNgn)}). Complete payment and return here — access unlocks automatically.';
+      });
+      _startPaymentPolling();
+
+      try {
+        final uri = Uri.parse(url);
+        final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+        if (!launched && mounted) {
+          await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
+        }
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            _paymentErrorMsg = 'Could not open Paystack checkout automatically. Please try again. ($e)';
+          });
+        }
+      }
+    } else {
+      setState(() {
+        _isStartingPaystack = false;
+        _paymentErrorMsg = res['error']?.toString() ?? 'Could not initialize Paystack payment.';
+      });
+    }
+  }
+
+  void _startPaymentPolling() {
+    _paymentPollTimer?.cancel();
+    _paymentPollTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (mounted && _pendingPaymentRef != null && !_isVerifyingPayment) {
+        _verifyPendingPayment(silent: true);
+      }
+    });
+  }
+
+  Future<void> _verifyPendingPayment({bool silent = false}) async {
+    final ref = _pendingPaymentRef;
+    if (ref == null || ref.isEmpty || _isVerifyingPayment) return;
+
+    if (!silent) {
+      setState(() {
+        _isVerifyingPayment = true;
+        _paymentErrorMsg = null;
+      });
+    } else {
+      _isVerifyingPayment = true;
+    }
+
+    try {
+      final email = _payEmailCtrl.text.trim().isNotEmpty ? _payEmailCtrl.text.trim() : await _currentEmail();
+      final res = await ActivationCodeService.instance.verifyActivationPayment(
+        reference: ref,
+        email: email,
+      );
+      if (!mounted) return;
+
+      if (res['activated'] == true) {
+        _paymentPollTimer?.cancel();
+        _pendingPaymentRef = null;
+        final code = res['code']?.toString();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              code != null
+                  ? 'Payment confirmed! Account activated automatically ($code).'
+                  : 'Payment confirmed! Your WavePass account is now active.',
+            ),
+            backgroundColor: AppColors.accentGreen,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+        await AppNotifier.promptEnableNotifications(context);
+        if (!mounted) return;
+        context.go(AppRouter.routerSetup);
+        return;
+      }
+
+      if (!silent) {
+        setState(() {
+          _paymentStatusMsg = res['message']?.toString() ??
+              'Payment is still processing on Paystack. We will keep checking automatically.';
+          if (res['ok'] == false && res['pending'] != true) {
+            _paymentErrorMsg = res['error']?.toString();
+          }
+        });
+      }
+    } finally {
+      _isVerifyingPayment = false;
+      if (mounted && !silent) {
+        setState(() {});
+      }
+    }
   }
 
   Future<void> _handleActivate() async {
@@ -299,7 +460,7 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
                 const SizedBox(height: 20),
 
                 const Text(
-                  "Activation Code Required",
+                  "Activate Your WavePass Venue",
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 22,
@@ -309,7 +470,7 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  "All new WavePass accounts require an authorized activation code before configuring a venue. Each code is strictly limited to one venue.",
+                  "Pay online with Paystack for instant automatic activation (₦70,000/year or ₦7,000/month), or enter an existing activation code below.",
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 13,
@@ -317,7 +478,7 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
                     height: 1.5,
                   ),
                 ),
-                const SizedBox(height: 28),
+                const SizedBox(height: 24),
 
                 if (_expiryNotice != null) ...[
                   Container(
@@ -343,6 +504,333 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
                   const SizedBox(height: 16),
                 ],
 
+                // Automatic Paystack Activation Card
+                Container(
+                  key: const Key('paystack_activation_card'),
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: AppColors.containerBg,
+                    borderRadius: BorderRadius.circular(22),
+                    border: Border.all(color: AppColors.accentGreen.withValues(alpha: 0.45), width: 1.5),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.bolt_rounded, color: AppColors.accentGreen, size: 18),
+                          const SizedBox(width: 6),
+                          const Expanded(
+                            child: Text(
+                              "INSTANT ACTIVATION VIA PAYSTACK",
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w900,
+                                color: AppColors.primary,
+                                letterSpacing: 0.8,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: AppColors.accentGreen.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const Text(
+                              "AUTO-UNLOCK",
+                              style: TextStyle(
+                                fontSize: 9,
+                                fontWeight: FontWeight.w900,
+                                color: AppColors.accentGreen,
+                                letterSpacing: 0.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+
+                      // Plan Toggle Cards: Yearly (₦70,000) vs Monthly (₦7,000/mo)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: GestureDetector(
+                              key: const Key('activation_plan_yearly'),
+                              onTap: () => setState(() => _isYearlyPlan = true),
+                              child: Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: _isYearlyPlan
+                                      ? AppColors.accentGreen.withValues(alpha: 0.12)
+                                      : AppColors.white,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: _isYearlyPlan ? AppColors.accentGreen : AppColors.cardBorder,
+                                    width: _isYearlyPlan ? 2 : 1,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.accentGreen,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: const Text(
+                                        "SAVE ₦14,000",
+                                        style: TextStyle(
+                                          fontSize: 9,
+                                          fontWeight: FontWeight.w900,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    const Text(
+                                      "1 Year",
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                        color: AppColors.primary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    const Text(
+                                      "₦70,000",
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w900,
+                                        color: AppColors.accentGreen,
+                                      ),
+                                    ),
+                                    const Text(
+                                      "12 months access",
+                                      style: TextStyle(fontSize: 10, color: AppColors.textLight),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: GestureDetector(
+                              key: const Key('activation_plan_monthly'),
+                              onTap: () => setState(() => _isYearlyPlan = false),
+                              child: Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: !_isYearlyPlan
+                                      ? AppColors.primary.withValues(alpha: 0.08)
+                                      : AppColors.white,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: !_isYearlyPlan ? AppColors.primary : AppColors.cardBorder,
+                                    width: !_isYearlyPlan ? 2 : 1,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.primary.withValues(alpha: 0.12),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: const Text(
+                                        "FLEXIBLE",
+                                        style: TextStyle(
+                                          fontSize: 9,
+                                          fontWeight: FontWeight.w900,
+                                          color: AppColors.primary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    const Text(
+                                      "Monthly",
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                        color: AppColors.primary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    const Text(
+                                      "₦7,000/mo",
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w900,
+                                        color: AppColors.primary,
+                                      ),
+                                    ),
+                                    const Text(
+                                      "1–11 months",
+                                      style: TextStyle(fontSize: 10, color: AppColors.textLight),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      if (!_isYearlyPlan) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: AppColors.white,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: AppColors.cardBorder),
+                          ),
+                          child: Row(
+                            children: [
+                              const Expanded(
+                                child: Text(
+                                  "Duration (less than 1 year)",
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.primary),
+                                ),
+                              ),
+                              IconButton(
+                                key: const Key('activation_months_minus'),
+                                visualDensity: VisualDensity.compact,
+                                onPressed: _selectedMonths > 1
+                                    ? () => setState(() => _selectedMonths--)
+                                    : null,
+                                icon: const Icon(Icons.remove_circle_outline_rounded, size: 22),
+                              ),
+                              Text(
+                                "$_selectedMonths ${_selectedMonths == 1 ? 'month' : 'months'}",
+                                key: const Key('activation_months_label'),
+                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: AppColors.primary),
+                              ),
+                              IconButton(
+                                key: const Key('activation_months_plus'),
+                                visualDensity: VisualDensity.compact,
+                                onPressed: _selectedMonths < 11
+                                    ? () => setState(() => _selectedMonths++)
+                                    : null,
+                                icon: const Icon(Icons.add_circle_outline_rounded, size: 22),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _payEmailCtrl,
+                        keyboardType: TextInputType.emailAddress,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          hintText: "Account email for receipt & activation",
+                          isDense: true,
+                          filled: true,
+                          fillColor: AppColors.white,
+                          prefixIcon: const Icon(Icons.email_outlined, size: 18),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: const BorderSide(color: AppColors.cardBorder),
+                          ),
+                        ),
+                      ),
+
+                      if (_paymentErrorMsg != null) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          _paymentErrorMsg!,
+                          style: const TextStyle(fontSize: 12, color: AppColors.accentRed, fontWeight: FontWeight.w600),
+                        ),
+                      ],
+
+                      if (_paymentStatusMsg != null) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: AppColors.accentGreen.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: AppColors.accentGreen.withValues(alpha: 0.35)),
+                          ),
+                          child: Row(
+                            children: [
+                              const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.accentGreen),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  _paymentStatusMsg!,
+                                  style: const TextStyle(fontSize: 11.5, color: AppColors.primary, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 14),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 50,
+                        child: ElevatedButton.icon(
+                          key: const Key('paystack_pay_activate_button'),
+                          onPressed: _isStartingPaystack ? null : _handlePayWithPaystack,
+                          icon: _isStartingPaystack
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                )
+                              : const Icon(Icons.lock_open_rounded, size: 18, color: Colors.white),
+                          label: Text(
+                            _isStartingPaystack
+                                ? "Opening Paystack..."
+                                : "Pay ${ActivationCodeService.formatNaira(_selectedPriceNgn)} with Paystack",
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w900, color: Colors.white),
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.accentGreen,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                          ),
+                        ),
+                      ),
+
+                      if (_pendingPaymentRef != null) ...[
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 44,
+                          child: OutlinedButton.icon(
+                            onPressed: _isVerifyingPayment ? null : () => _verifyPendingPayment(silent: false),
+                            icon: _isVerifyingPayment
+                                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                                : const Icon(Icons.verified_rounded, size: 18, color: AppColors.accentGreen),
+                            label: Text(
+                              _isVerifyingPayment ? "Verifying payment..." : "I've Paid — Verify & Unlock Now",
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: AppColors.primary),
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(color: AppColors.accentGreen),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 20),
+
                 // Activation Card Form
                 Container(
                   padding: const EdgeInsets.all(22),
@@ -355,7 +843,7 @@ class _VenueActivationScreenState extends State<VenueActivationScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        "ENTER ACTIVATION CODE",
+                        "ALREADY HAVE AN ACTIVATION CODE?",
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w800,

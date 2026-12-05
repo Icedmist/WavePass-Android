@@ -285,7 +285,7 @@ void main() {
 
       // Dialog is dismissed, still on activation screen
       expect(find.text("Are you sure you want to log out and switch accounts?"), findsNothing);
-      expect(find.text("Activation Code Required"), findsOneWidget);
+      expect(find.text("Activate Your WavePass Venue"), findsOneWidget);
     });
 
     testWidgets('Confirming Log Out clears user credentials and navigates to /login', (tester) async {

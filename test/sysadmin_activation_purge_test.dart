@@ -1,8 +1,10 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wavepass_mobile/core/services/activation_code_service.dart';
 import 'package:wavepass_mobile/core/services/system_admin_service.dart';
 import 'package:wavepass_mobile/core/services/voucher_history_service.dart';
+import 'package:wavepass_mobile/screens/venue_activation_screen.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -166,6 +168,56 @@ void main() {
       expect(afterPurge.any((v) => v.code == 'WP-EXPIRED-2'), isFalse);
       expect(afterPurge.any((v) => v.code == 'WP-VALID-1'), isTrue);
       expect(afterPurge.any((v) => v.code == 'WP-VALID-2'), isTrue);
+    });
+  });
+
+  group('Paystack Automatic Activation Pricing & UI Tests', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    test('calculates ₦70,000 for 1 year and ₦7,000/month for less than a year', () {
+      expect(ActivationCodeService.yearlyPriceNgn, 70000);
+      expect(ActivationCodeService.monthlyPriceNgn, 7000);
+      expect(ActivationCodeService.yearlySavingsNgn, 14000);
+
+      expect(ActivationCodeService.calculatePriceNgn(isYearly: true), 70000);
+      expect(ActivationCodeService.calculatePriceNgn(isYearly: false, months: 1), 7000);
+      expect(ActivationCodeService.calculatePriceNgn(isYearly: false, months: 3), 21000);
+      expect(ActivationCodeService.calculatePriceNgn(isYearly: false, months: 6), 42000);
+      expect(ActivationCodeService.calculatePriceNgn(isYearly: false, months: 11), 77000);
+      expect(ActivationCodeService.calculatePriceNgn(isYearly: false, months: 12), 70000);
+
+      expect(ActivationCodeService.formatNaira(70000), '₦70,000');
+      expect(ActivationCodeService.formatNaira(7000), '₦7,000');
+      expect(ActivationCodeService.formatNaira(21000), '₦21,000');
+    });
+
+    testWidgets('VenueActivationScreen toggles between ₦70,000 yearly and ₦7,000/month plans', (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: VenueActivationScreen()));
+      await tester.pumpAndSettle();
+
+      // Default is 1 Year (₦70,000)
+      expect(find.text('Pay ₦70,000 with Paystack'), findsOneWidget);
+
+      // Tap Monthly plan (₦7,000/mo)
+      await tester.tap(find.byKey(const Key('activation_plan_monthly')));
+      await tester.pumpAndSettle();
+      expect(find.text('1 month'), findsOneWidget);
+      expect(find.text('Pay ₦7,000 with Paystack'), findsOneWidget);
+
+      // Increment to 3 months -> ₦21,000
+      await tester.tap(find.byKey(const Key('activation_months_plus')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('activation_months_plus')));
+      await tester.pumpAndSettle();
+      expect(find.text('3 months'), findsOneWidget);
+      expect(find.text('Pay ₦21,000 with Paystack'), findsOneWidget);
+
+      // Switch back to Yearly -> ₦70,000
+      await tester.tap(find.byKey(const Key('activation_plan_yearly')));
+      await tester.pumpAndSettle();
+      expect(find.text('Pay ₦70,000 with Paystack'), findsOneWidget);
     });
   });
 }

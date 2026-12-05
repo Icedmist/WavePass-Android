@@ -28,6 +28,29 @@ class ActivationCodeService {
 
   static const String _superAdminEmail = 'talk2icedmist@gmail.com';
 
+  /// Server-locked activation pricing (NGN).
+  /// - 1 Year (12 months / 365 days): ₦70,000
+  /// - Less than a year (1–11 months): ₦7,000 per month
+  static const int yearlyPriceNgn = 70000;
+  static const int monthlyPriceNgn = 7000;
+  static const int yearlySavingsNgn = (monthlyPriceNgn * 12) - yearlyPriceNgn;
+
+  static int calculatePriceNgn({required bool isYearly, int months = 1}) {
+    if (isYearly || months >= 12) return yearlyPriceNgn;
+    final clamped = months < 1 ? 1 : (months > 11 ? 11 : months);
+    return clamped * monthlyPriceNgn;
+  }
+
+  static String formatNaira(int amountNgn) {
+    final digits = amountNgn.toString();
+    final buf = StringBuffer();
+    for (int i = 0; i < digits.length; i++) {
+      if (i > 0 && (digits.length - i) % 3 == 0) buf.write(',');
+      buf.write(digits[i]);
+    }
+    return '₦$buf';
+  }
+
   /// Synchronous cached status for router guards. Warmed at startup via
   /// [warmCache]; refreshed by [isAccountActivated] and [reverifyActivations].
   bool isActivatedCached = false;
@@ -79,19 +102,23 @@ class ActivationCodeService {
     await prefs.setBool(keyGlobalActivated, true);
     if (targetEmail.isNotEmpty) {
       await prefs.setBool('$_keyActivationPrefix$targetEmail', true);
-      await prefs.setBool('$_keyPermanentActivationPrefix$targetEmail', true);
+      if (expiresAt == null || expiresAt.isEmpty) {
+        await prefs.setBool('$_keyPermanentActivationPrefix$targetEmail', true);
+      } else {
+        await prefs.remove('$_keyPermanentActivationPrefix$targetEmail');
+      }
       if (code != null) {
         await prefs.setString('$_keyActivatedCodePrefix$targetEmail', code);
       } else {
         await prefs.remove('$_keyActivatedCodePrefix$targetEmail');
       }
-      if (expiresAt != null) {
+      if (expiresAt != null && expiresAt.isNotEmpty) {
         await prefs.setString('$_keyExpiryPrefix$targetEmail', expiresAt);
       } else {
         await prefs.remove('$_keyExpiryPrefix$targetEmail');
       }
     }
-    if (expiresAt != null) {
+    if (expiresAt != null && expiresAt.isNotEmpty) {
       await prefs.setString(keyGlobalExpiry, expiresAt);
     } else {
       await prefs.remove(keyGlobalExpiry);
@@ -337,6 +364,92 @@ class ActivationCodeService {
       }
     } catch (e) {
       return {'ok': false, 'error': 'Failed to connect to activation server: $e'};
+    }
+  }
+
+  /// Initializes an automatic Paystack checkout for venue activation.
+  /// - Yearly (1 year): ₦70,000
+  /// - Monthly (< 1 year, 1–11 months): ₦7,000/month
+  Future<Map<String, dynamic>> initializeActivationPayment({
+    required String email,
+    required bool isYearly,
+    int months = 1,
+    String? venueId,
+    String? venueName,
+    String? name,
+    String? phone,
+  }) async {
+    final targetEmail = email.toLowerCase().trim();
+    if (targetEmail.isEmpty || !targetEmail.contains('@')) {
+      return {'ok': false, 'error': 'A valid email address is required'};
+    }
+    final clampedMonths = isYearly ? 12 : (months < 1 ? 1 : (months > 11 ? 11 : months));
+    try {
+      final res = await http
+          .post(
+            Uri.parse('${ApiConstants.cloudBaseUrl}/api/v1/admin/activation-payments/initialize'),
+            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            body: jsonEncode({
+              'email': targetEmail,
+              'plan': isYearly ? 'yearly' : 'monthly',
+              'months': clampedMonths,
+              if (venueId != null && venueId.trim().isNotEmpty) 'venueId': venueId.trim(),
+              if (venueName != null && venueName.trim().isNotEmpty) 'venueName': venueName.trim(),
+              if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+              if (phone != null && phone.trim().isNotEmpty) 'phone': phone.trim(),
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode >= 200 && res.statusCode < 300 && data['ok'] == true) {
+        return data;
+      }
+      return {
+        'ok': false,
+        'error': data['error']?.toString() ?? data['message']?.toString() ?? 'Failed to start Paystack payment',
+      };
+    } catch (e) {
+      return {'ok': false, 'error': 'Unable to reach payment server: $e'};
+    }
+  }
+
+  /// Verifies a Paystack activation payment with the backend and immediately
+  /// stores the granted activation locally so the user unlocks access automatically.
+  Future<Map<String, dynamic>> verifyActivationPayment({
+    required String reference,
+    String? email,
+  }) async {
+    final cleanRef = reference.trim();
+    if (cleanRef.isEmpty) {
+      return {'ok': false, 'activated': false, 'error': 'Payment reference is required'};
+    }
+    final targetEmail = (email ?? await _getCurrentUserEmail()).toLowerCase().trim();
+    final prefs = await SharedPreferences.getInstance();
+
+    try {
+      final res = await http
+          .post(
+            Uri.parse('${ApiConstants.cloudBaseUrl}/api/v1/admin/activation-payments/verify'),
+            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            body: jsonEncode({'reference': cleanRef}),
+          )
+          .timeout(const Duration(seconds: 12));
+
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode >= 200 && res.statusCode < 300 && data['activated'] == true) {
+        final effectiveEmail = (data['email']?.toString() ?? targetEmail).toLowerCase().trim();
+        await _storeActivation(
+          prefs,
+          effectiveEmail,
+          data['code']?.toString(),
+          data['expiresAt']?.toString(),
+        );
+        return data;
+      }
+      return data;
+    } catch (e) {
+      return {'ok': false, 'activated': false, 'pending': true, 'error': 'Verification check failed: $e'};
     }
   }
 

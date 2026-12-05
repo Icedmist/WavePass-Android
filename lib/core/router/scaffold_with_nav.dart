@@ -1,12 +1,26 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import '../services/staff_role_service.dart';
 import '../theme/app_theme.dart';
 
 class ScaffoldWithNav extends StatelessWidget {
   const ScaffoldWithNav({super.key, required this.navigationShell});
   final StatefulNavigationShell navigationShell;
 
-  void _go(int i) => navigationShell.goBranch(i, initialLocation: i == navigationShell.currentIndex);
+  void _go(BuildContext context, int i) {
+    // Cashiers cannot open Wallet (4) or Admin settings (5)
+    if (StaffRoleService.instance.isCashier && (i == 4 || i == 5)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Restricted to Venue Owners & Admins'),
+          backgroundColor: AppColors.primary,
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    navigationShell.goBranch(i, initialLocation: i == navigationShell.currentIndex);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -25,7 +39,7 @@ class ScaffoldWithNav extends StatelessWidget {
             borderRadius: BorderRadius.circular(28),
             child: NavigationBar(
               selectedIndex: navigationShell.currentIndex,
-              onDestinationSelected: _go,
+              onDestinationSelected: (i) => _go(context, i),
               backgroundColor: AppColors.white,
               indicatorColor: Colors.transparent,
               elevation: 0,

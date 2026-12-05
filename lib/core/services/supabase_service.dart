@@ -104,10 +104,11 @@ class SupabaseService {
               final v = Map<String, dynamic>.from(memberRes['Venue'] as Map);
               if (user != null && user.id != userRow['id']) {
                 try {
+                  final existingRole = memberRes['role']?.toString();
                   await client.from('VenueMember').upsert({
                     'venueId': v['id'],
                     'userId': user.id,
-                    'role': 'Owner',
+                    'role': (existingRole != null && existingRole.isNotEmpty) ? existingRole : 'Owner',
                   });
                 } catch (_) {}
               }

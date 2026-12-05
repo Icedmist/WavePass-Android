@@ -42,7 +42,14 @@ class SystemAdminService {
 
   Future<Map<String, String>> _getAuthHeaders() async {
     final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString(_keyAdminToken) ?? '';
+    var token = prefs.getString(_keyAdminToken) ?? '';
+    if (token.isEmpty) {
+      try {
+        if (SupabaseService.isInitialized) {
+          token = SupabaseService.instance.client.auth.currentSession?.accessToken ?? '';
+        }
+      } catch (_) {}
+    }
     return {
       'Content-Type': 'application/json',
       'Accept': 'application/json',

@@ -10,6 +10,7 @@ import '../core/services/router_discovery_service.dart';
 import '../core/services/voucher_history_service.dart';
 import '../core/services/system_admin_service.dart';
 import '../core/services/activation_code_service.dart';
+import '../core/services/staff_role_service.dart';
 import '../core/services/app_update_service.dart';
 import '../core/services/user_app_state_service.dart';
 import 'voucher_history_sheet.dart';
@@ -37,8 +38,12 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
   bool _hideBalance = true; // Hidden by default
   double _availableBalanceNgn = 0.0;
   int? _expiryDaysLeft;
+  String? _expiryRemainingFormatted;
   Map<String, dynamic>? _funnel;
   bool _loadingFunnel = false;
+  bool _portalUploaded = false;
+  bool _hasSoldPass = false;
+  bool _checklistDismissed = false;
 
   @override
   void initState() {
@@ -47,6 +52,8 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
     _onVenueChanged();
     _loadDashboard();
     _enforceActivation();
+    _loadOnboardingChecklist();
+    StaffRoleService.instance.refreshRole();
     VoucherHistoryService.instance.startMonitoring(context);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppNotifier.instance.requestPermission();
@@ -96,18 +103,45 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
       }
       await _checkVenueReadiness();
       await _loadLicenseAndFunnel();
+      await ActivationCodeService.instance.checkAndNotifyPreExpiry();
+    } catch (_) {}
+  }
+
+  Future<void> _loadOnboardingChecklist() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final portalDone = prefs.getBool('wavepass_portal_suite_uploaded') == true;
+      final dismissed = prefs.getBool('wavepass_setup_checklist_dismissed') == true;
+      final history = await VoucherHistoryService.instance.getHistory();
+      if (mounted) {
+        setState(() {
+          _portalUploaded = portalDone;
+          _hasSoldPass = history.isNotEmpty;
+          _checklistDismissed = dismissed;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _dismissChecklist() async {
+    setState(() => _checklistDismissed = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('wavepass_setup_checklist_dismissed', true);
     } catch (_) {}
   }
 
   /// Activation countdown + sales funnel for the sticky header and cards.
   Future<void> _loadLicenseAndFunnel() async {
     try {
-      final expiryIso = await ActivationCodeService.instance.getActivationExpiry();
-      int? daysLeft;
-      if (expiryIso != null && expiryIso.isNotEmpty) {
-        try {
-          daysLeft = DateTime.parse(expiryIso).difference(DateTime.now()).inDays;
-        } catch (_) {}
+      final summary = await ActivationCodeService.instance.getLicenseSummary();
+      final daysLeft = summary['daysRemaining'] as int?;
+      final remFmt = summary['formattedRemaining']?.toString();
+      if (mounted) {
+        setState(() {
+          _expiryDaysLeft = summary['isPermanent'] == true ? null : daysLeft;
+          _expiryRemainingFormatted = remFmt;
+        });
       }
       final vid = VenueStateService.instance.currentVenueId;
       Map<String, dynamic>? funnel;
@@ -374,6 +408,39 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
     }
   }
 
+  Widget _checklistStep(String label, bool done, VoidCallback? onTap) {
+    return InkWell(
+      onTap: done ? null : onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(
+          children: [
+            Icon(
+              done ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+              size: 18,
+              color: done ? AppColors.accentGreen : AppColors.textLight,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: done ? FontWeight.w600 : FontWeight.w800,
+                  color: done ? AppColors.textLight : AppColors.primary,
+                  decoration: done ? TextDecoration.lineThrough : null,
+                ),
+              ),
+            ),
+            if (!done && onTap != null)
+              const Icon(Icons.arrow_forward_ios_rounded, size: 12, color: AppColors.primary),
+          ],
+        ),
+      ),
+    );
+  }
+
   String _timeAgo(dynamic iso) {
     try {
       final dt = DateTime.parse(iso.toString());
@@ -542,6 +609,7 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
                 children: [
                   if (_expiryDaysLeft != null && _expiryDaysLeft! <= 7)
                     Container(
+                      key: const Key('dashboard_license_renewal_banner'),
                       margin: const EdgeInsets.only(bottom: 12),
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
@@ -555,16 +623,60 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> {
                         Expanded(
                           child: Text(
                             _expiryDaysLeft! <= 0
-                                ? 'Activation expired — redeem a new code to resume all activity.'
-                                : 'Activation expires in ${_expiryDaysLeft!} day${_expiryDaysLeft == 1 ? '' : 's'} — request a new code before you are paused.',
+                                ? 'License expired — renew via Paystack (₦70,000/yr or ₦7,000/mo) to resume.'
+                                : 'License expires in ${_expiryRemainingFormatted ?? '${_expiryDaysLeft!} days'} — renew via Paystack to stay active.',
                             style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: _expiryDaysLeft! <= 3 ? AppColors.accentRed : const Color(0xFF92400E)),
                           ),
                         ),
                         TextButton(
                           onPressed: () => context.push(AppRouter.activateVenue),
-                          child: const Text('Renew', style: TextStyle(fontSize: 11)),
+                          child: const Text('Renew', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
                         ),
                       ]),
+                    ),
+                  // 5a. First-Time 4-Step Setup Checklist Card
+                  if (StaffRoleService.instance.isOwnerOrAdmin &&
+                      !_checklistDismissed &&
+                      (!_hasRouter || !_portalUploaded || !_hasSoldPass))
+                    Container(
+                      key: const Key('dashboard_setup_checklist'),
+                      margin: const EdgeInsets.only(bottom: 14),
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: AppColors.containerBg,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: AppColors.cardBorder),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.checklist_rounded, size: 18, color: AppColors.accentGreen),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Text(
+                                  'GETTING STARTED CHECKLIST',
+                                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, letterSpacing: 0.8, color: AppColors.primary),
+                                ),
+                              ),
+                              InkWell(
+                                key: const Key('dismiss_setup_checklist_btn'),
+                                onTap: _dismissChecklist,
+                                child: const Text(
+                                  'Dismiss',
+                                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textLight),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          _checklistStep('1. Activate WavePass Account', true, null),
+                          _checklistStep('2. Connect MikroTik Router', _hasRouter, () => context.push(AppRouter.routerSetup)),
+                          _checklistStep('3. Upload Captive Portal Suite', _portalUploaded, () => context.push(AppRouter.routerSetup)),
+                          _checklistStep('4. Sell Your First Pass', _hasSoldPass, () => context.go(AppRouter.sellPass)),
+                        ],
+                      ),
                     ),
             if (!_hasRouter && !_loadingStats)
               Container(

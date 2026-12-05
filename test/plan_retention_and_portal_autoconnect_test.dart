@@ -323,8 +323,9 @@ void main() {
       expect(html.contains("notifyCloudVoucherLogin(v, function()"), isTrue);
       expect(html.contains("keepalive: true"), isTrue);
 
-      // Verify expired error marks voucher EXPIRED in cloud
-      expect(html.contains("body: JSON.stringify({ status: 'EXPIRED'"), isTrue);
+      // Verify expired error marks voucher EXPIRED via hardened backend /portal/voucher-expire (not anon Supabase PATCH)
+      expect(html.contains("https://api.nexawavepass.com/api/v1/portal/voucher-expire"), isTrue);
+      expect(html.contains("supabase.co/rest/v1/Voucher?displayCodeEnc="), isFalse);
     });
 
     test('generateStatusHtml calls idempotent backend /portal/voucher-login with venue UUID', () {

@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'supabase_service.dart';
 import 'router_discovery_service.dart';
 import 'activation_code_service.dart';
+import 'staff_role_service.dart';
 
 /// Manages user session lifecycle, enforcing a strict 48-hour (2-day)
 /// session expiration policy across the app.
@@ -113,6 +114,7 @@ class SessionService {
         RouterDiscoveryService.routersNotifier.value = const [];
         RouterDiscoveryService.activeRouterIdNotifier.value = null;
         await ActivationCodeService.instance.clearCache();
+        await StaffRoleService.instance.clear();
       }
       // Never wipe venue identity or voucher history on simple session expiration:
       // user will re-authenticate with credentials and seamlessly resume their venue and vouchers.

@@ -2449,14 +2449,11 @@ $_rfc1321Md5Js
             var errTxt = (errEl.innerText || '').toLowerCase();
             if (errTxt.indexOf('uptime') !== -1 || errTxt.indexOf('limit') !== -1 || errTxt.indexOf('expire') !== -1 || errTxt.indexOf('not found') !== -1 || errTxt.indexOf('invalid') !== -1) {
               if (savedV) {
-                fetch('https://vvoenmdzavyzlisykhks.supabase.co/rest/v1/Voucher?displayCodeEnc=eq.' + encodeURIComponent(savedV), {
-                  method: 'PATCH',
-                  headers: {
-                    'apikey': 'sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-                    'Authorization': 'Bearer sb_publishable_Lyp5cAFr5o0gSSvKEtp3QQ_4p0nPEKR',
-                    'Content-Type': 'application/json'
-                  },
-                  body: JSON.stringify({ status: 'EXPIRED', consumedAt: new Date().toISOString() })
+                fetch('https://api.nexawavepass.com/api/v1/portal/voucher-expire', {
+                  method: 'POST',
+                  keepalive: true,
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ code: savedV, reason: errTxt.slice(0, 120), venueId: '$effectiveVenueTarget' })
                 }).catch(function(){});
               }
               try {
@@ -3094,6 +3091,12 @@ $_rfc1321Md5Js
       );
 
       final uploadedCount = res.values.where((v) => v).length;
+      if (uploadedCount > 0) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool('wavepass_portal_suite_uploaded', true);
+        } catch (_) {}
+      }
       if (mounted) {
         if (uploadedCount > 0) {
           ScaffoldMessenger.of(context).showSnackBar(

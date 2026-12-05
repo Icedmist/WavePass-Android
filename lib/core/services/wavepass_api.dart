@@ -125,7 +125,7 @@ class WavePassApi {
   // ── Plan endpoints ─────────────────────────────────────────────────────
   Future<List<dynamic>> listPlans({String? venueId}) async {
     final query = venueId != null ? '?venueId=$venueId' : '';
-    final res = await http.get(Uri.parse('$_base/api/v1/plans$query'), headers: _jsonHeaders).timeout(_timeout);
+    final res = await http.get(Uri.parse('$_base/api/v1/plans$query'), headers: await _authHeaders()).timeout(_timeout);
     if (res.statusCode == 200) {
       final decoded = jsonDecode(res.body);
       if (decoded is List) return decoded;
@@ -147,7 +147,7 @@ class WavePassApi {
   }
 
   Future<Map<String, dynamic>> deletePlan(String id) async {
-    final res = await http.delete(Uri.parse('$_base/api/v1/plans/$id'), headers: _jsonHeaders).timeout(_timeout);
+    final res = await http.delete(Uri.parse('$_base/api/v1/plans/$id'), headers: await _authHeaders()).timeout(_timeout);
     return _decode(res);
   }
 
@@ -400,13 +400,68 @@ class WavePassApi {
   // ── Router endpoints ──────────────────────────────────────────────────
   Future<List<dynamic>> listRouters({String? venueId}) async {
     final query = venueId != null ? '?venueId=$venueId' : '';
-    final res = await http.get(Uri.parse('$_base/api/v1/routers$query'), headers: _jsonHeaders).timeout(_timeout);
+    final res = await http.get(Uri.parse('$_base/api/v1/routers$query'), headers: await _authHeaders()).timeout(_timeout);
     if (res.statusCode == 200) {
       final decoded = jsonDecode(res.body);
       if (decoded is List) return decoded;
       if (decoded is Map && decoded['data'] is List) return decoded['data'];
     }
     return [];
+  }
+
+  // ── Staff / Cashier Roles (4b) ────────────────────────────────────────
+  Future<Map<String, dynamic>> getMyStaffRole({required String email, String? venueId}) {
+    final q = venueId != null && venueId.isNotEmpty
+        ? '?email=${Uri.encodeComponent(email)}&venueId=${Uri.encodeComponent(venueId)}'
+        : '?email=${Uri.encodeComponent(email)}';
+    return _get('/api/v1/venues/staff/me$q');
+  }
+
+  Future<Map<String, dynamic>> listStaff(String venueId) {
+    return _get('/api/v1/venues/${Uri.encodeComponent(venueId)}/staff');
+  }
+
+  Future<Map<String, dynamic>> addStaff({
+    required String venueId,
+    required String email,
+    String? name,
+    String? phone,
+    String role = 'Cashier',
+  }) {
+    return _post('/api/v1/venues/${Uri.encodeComponent(venueId)}/staff', {
+      'email': email,
+      if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+      if (phone != null && phone.trim().isNotEmpty) 'phone': phone.trim(),
+      'role': role,
+    });
+  }
+
+  Future<Map<String, dynamic>> updateStaffRole({
+    required String venueId,
+    required String userId,
+    required String role,
+  }) {
+    return _patch('/api/v1/venues/${Uri.encodeComponent(venueId)}/staff/${Uri.encodeComponent(userId)}', {
+      'role': role,
+    });
+  }
+
+  Future<Map<String, dynamic>> removeStaff({
+    required String venueId,
+    required String userId,
+  }) async {
+    final res = await http
+        .delete(
+          Uri.parse('$_base/api/v1/venues/${Uri.encodeComponent(venueId)}/staff/${Uri.encodeComponent(userId)}'),
+          headers: await _authHeaders(),
+        )
+        .timeout(_timeout);
+    return _decode(res);
+  }
+
+  // ── Daily / Weekly / Monthly Sales Summary (4c) ───────────────────────
+  Future<Map<String, dynamic>> fetchSalesSummary(String venueId, {String period = 'weekly'}) {
+    return _get('/api/v1/venues/${Uri.encodeComponent(venueId)}/sales-summary?period=${Uri.encodeComponent(period)}');
   }
 
   Future<Map<String, dynamic>> getRouterHealth(String routerId) {

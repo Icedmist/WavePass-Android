@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import '../core/router/app_router.dart';
 import '../core/services/supabase_service.dart';
 import '../core/services/venue_state_service.dart';
 import '../core/services/voucher_history_service.dart';
@@ -112,6 +113,11 @@ class _SalesHistoryScreenState extends State<SalesHistoryScreen> {
         ),
         title: const Text('Sales History', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: AppColors.primary)),
         actions: [
+          IconButton(
+            onPressed: () => context.push(AppRouter.salesSummary),
+            icon: const Icon(Icons.bar_chart_rounded, color: AppColors.primary),
+            tooltip: 'Daily / Weekly Summary',
+          ),
           IconButton(onPressed: _load, icon: const Icon(Icons.refresh_rounded, color: AppColors.primary), tooltip: 'Refresh'),
         ],
       ),

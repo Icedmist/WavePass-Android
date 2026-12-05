@@ -3,7 +3,9 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../constants/api_constants.dart';
+import 'notification_service.dart';
 import 'supabase_service.dart';
+import 'voucher_history_service.dart';
 
 /// Service responsible for managing venue activation codes.
 ///
@@ -314,6 +316,117 @@ class ActivationCodeService {
   Future<String?> getLastExpired() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString(keyLastExpired);
+  }
+
+  /// Returns structured license status for Account Center & Dashboard renewal banner.
+  Future<Map<String, dynamic>> getLicenseSummary([String? email]) async {
+    final prefs = await SharedPreferences.getInstance();
+    final targetEmail = (email ?? await _getCurrentUserEmail()).toLowerCase().trim();
+    final isSuper = targetEmail == _superAdminEmail;
+    final code = await getActivatedCode(targetEmail);
+    final expiryIso = await getActivationExpiry(targetEmail);
+    final isPermanent = isSuper ||
+        ((expiryIso == null || expiryIso.isEmpty) &&
+            (prefs.getBool('$_keyPermanentActivationPrefix$targetEmail') == true ||
+                prefs.getBool(keyGlobalActivated) == true));
+
+    if (isPermanent) {
+      return {
+        'active': true,
+        'isSuperAdmin': isSuper,
+        'isPermanent': true,
+        'isExpiringSoon': false,
+        'daysRemaining': null,
+        'formattedRemaining': isSuper ? 'System Admin (Permanent)' : 'Permanent License',
+        'code': code ?? (isSuper ? 'SUPER-ADMIN' : null),
+        'expiresAt': null,
+      };
+    }
+
+    if (expiryIso == null || expiryIso.isEmpty) {
+      final active = await isAccountActivated(targetEmail);
+      return {
+        'active': active,
+        'isSuperAdmin': false,
+        'isPermanent': active,
+        'isExpiringSoon': false,
+        'daysRemaining': null,
+        'formattedRemaining': active ? 'Active' : 'Inactive',
+        'code': code,
+        'expiresAt': null,
+      };
+    }
+
+    final expiry = DateTime.tryParse(expiryIso);
+    if (expiry == null) {
+      return {
+        'active': true,
+        'isSuperAdmin': false,
+        'isPermanent': false,
+        'isExpiringSoon': false,
+        'daysRemaining': null,
+        'formattedRemaining': 'Active',
+        'code': code,
+        'expiresAt': expiryIso,
+      };
+    }
+
+    final rem = expiry.difference(DateTime.now());
+    if (rem.isNegative || rem.inSeconds <= 0) {
+      return {
+        'active': false,
+        'isSuperAdmin': false,
+        'isPermanent': false,
+        'isExpiringSoon': true,
+        'daysRemaining': 0,
+        'formattedRemaining': 'Expired',
+        'code': code,
+        'expiresAt': expiryIso,
+      };
+    }
+
+    final daysLeft = (rem.inHours / 24).ceil();
+    return {
+      'active': true,
+      'isSuperAdmin': false,
+      'isPermanent': false,
+      'isExpiringSoon': rem.inDays < 7,
+      'daysRemaining': daysLeft,
+      'formattedRemaining': VoucherRecord.formatLifecycleDuration(rem),
+      'code': code,
+      'expiresAt': expiryIso,
+    };
+  }
+
+  /// Checks if the active subscription is within 7, 3, or 1 day of expiry and
+  /// dispatches a deduplicated local warning notification so owners renew in time.
+  Future<void> checkAndNotifyPreExpiry([String? email]) async {
+    try {
+      final summary = await getLicenseSummary(email);
+      if (summary['active'] != true || summary['isPermanent'] == true) return;
+      final daysRemaining = summary['daysRemaining'] as int?;
+      final expiresAt = summary['expiresAt']?.toString();
+      if (daysRemaining == null || expiresAt == null || daysRemaining > 7) return;
+
+      final milestone = daysRemaining <= 1 ? 1 : (daysRemaining <= 3 ? 3 : 7);
+      final prefs = await SharedPreferences.getInstance();
+      final dedupeKey = 'wavepass_pre_expiry_notified_${expiresAt}_$milestone';
+      if (prefs.getBool(dedupeKey) == true) return;
+
+      await prefs.setBool(dedupeKey, true);
+      final remText = summary['formattedRemaining']?.toString() ?? '$daysRemaining days';
+      AppNotifier.instance.push(
+        type: NotifyType.warning,
+        title: daysRemaining <= 1
+            ? 'WavePass License Expires Tomorrow'
+            : 'WavePass License Expires in $remText',
+        message: 'Renew now via Paystack (₦70,000/yr or ₦7,000/mo) in Account Center to avoid service interruption.',
+        reference: 'LICENSE_EXPIRY_$milestone',
+        showDeviceBar: true,
+      );
+    } catch (e) {
+      debugPrint('[ActivationCodeService] pre-expiry check note: $e');
+    }
   }
 
   /// Redeems an activation code to activate a venue for an account.

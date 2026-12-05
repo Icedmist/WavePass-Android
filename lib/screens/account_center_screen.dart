@@ -9,6 +9,8 @@ import '../core/services/venue_state_service.dart';
 import '../core/services/router_discovery_service.dart';
 import '../core/services/wavepass_api.dart';
 import '../core/services/system_admin_service.dart';
+import '../core/services/activation_code_service.dart';
+import '../core/services/staff_role_service.dart';
 import '../core/services/app_update_service.dart';
 import '../core/services/voucher_history_service.dart';
 import '../core/services/notification_service.dart';
@@ -46,6 +48,7 @@ class _AccountCenterScreenState extends State<AccountCenterScreen> {
   bool _changingPassword = false;
   bool _savingVenue = false;
   bool _isSystemAdmin = false;
+  Map<String, dynamic>? _licenseSummary;
 
   @override
   void initState() {
@@ -77,8 +80,13 @@ class _AccountCenterScreenState extends State<AccountCenterScreen> {
       _nameController.text = user?.userMetadata?['name']?.toString() ?? 'Venue Owner';
 
       final isAdmin = savedEmail.isNotEmpty && await SystemAdminService.instance.isSystemAdmin(savedEmail);
+      final licenseSummary = await ActivationCodeService.instance.getLicenseSummary(savedEmail);
+      await StaffRoleService.instance.refreshRole(email: savedEmail);
       if (mounted) {
-        setState(() => _isSystemAdmin = isAdmin);
+        setState(() {
+          _isSystemAdmin = isAdmin;
+          _licenseSummary = licenseSummary;
+        });
       }
 
       var venue = VenueStateService.instance.currentVenue;
@@ -745,9 +753,102 @@ class _AccountCenterScreenState extends State<AccountCenterScreen> {
                 ),
                 const SizedBox(height: 16),
 
-                // SECTION 4: QUICK HUBS & LEGAL
+                // SECTION 4: SUBSCRIPTION & LICENSE STATUS (1a)
+                if (_licenseSummary != null) ...[
+                  Container(
+                    key: const Key('account_license_status_card'),
+                    padding: const EdgeInsets.all(18),
+                    decoration: BoxDecoration(
+                      color: (_licenseSummary!['isExpiringSoon'] == true
+                              ? const Color(0xFFFEF3C7)
+                              : AppColors.accentGreen.withValues(alpha: 0.08)),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: (_licenseSummary!['isExpiringSoon'] == true
+                                ? const Color(0xFFD97706)
+                                : AppColors.accentGreen)
+                            .withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.workspace_premium_rounded,
+                              size: 18,
+                              color: _licenseSummary!['isExpiringSoon'] == true
+                                  ? const Color(0xFFD97706)
+                                  : AppColors.accentGreen,
+                            ),
+                            const SizedBox(width: 8),
+                            const Expanded(
+                              child: Text(
+                                'WAVEPASS SUBSCRIPTION',
+                                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, letterSpacing: 0.8, color: AppColors.primary),
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: AppColors.primary.withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                StaffRoleService.instance.currentRole.toUpperCase(),
+                                style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w900, color: AppColors.primary),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          _licenseSummary!['isPermanent'] == true
+                              ? (_licenseSummary!['formattedRemaining']?.toString() ?? 'Active License')
+                              : 'Remaining: ${_licenseSummary!['formattedRemaining'] ?? 'Active'}',
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: AppColors.primary),
+                        ),
+                        if (_licenseSummary!['code'] != null) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Code: ${_licenseSummary!['code']}',
+                            style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppColors.textLight),
+                          ),
+                        ],
+                        if (_licenseSummary!['isPermanent'] != true && StaffRoleService.instance.isOwnerOrAdmin) ...[
+                          const SizedBox(height: 12),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 42,
+                            child: ElevatedButton.icon(
+                              key: const Key('account_renew_license_button'),
+                              onPressed: () => context.push(AppRouter.activateVenue),
+                              icon: const Icon(Icons.bolt_rounded, size: 16, color: Colors.white),
+                              label: const Text(
+                                'Renew via Paystack (₦70,000/yr or ₦7,000/mo)',
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.accentGreen,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+
+                // SECTION 4B: QUICK HUBS & LEGAL
                 _section('VENUE HUBS', [
-                  _row(context, 'Venue Wallet & Payouts', Icons.account_balance_wallet_rounded, () => context.push(AppRouter.wallet), isLocked: true),
+                  _row(context, 'Daily / Weekly Sales Summary', Icons.bar_chart_rounded, () => context.push(AppRouter.salesSummary)),
+                  if (StaffRoleService.instance.canManageStaff)
+                    _row(context, 'Staff & Cashier Roles', Icons.groups_rounded, () => context.push(AppRouter.staffManagement)),
+                  if (StaffRoleService.instance.canManageWallet)
+                    _row(context, 'Venue Wallet & Payouts', Icons.account_balance_wallet_rounded, () => context.push(AppRouter.wallet), isLocked: true),
                   _row(context, 'Notifications', Icons.notifications_rounded, () => context.push(AppRouter.notifications)),
                   _row(context, 'How to Use & Onboarding Guide', Icons.help_outline_rounded, () => context.push(AppRouter.howToUse)),
                 ]),
